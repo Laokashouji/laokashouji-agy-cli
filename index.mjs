@@ -1473,8 +1473,8 @@ function modelLimits(id) {
   if (/^claude-(?:sonnet-4-6|opus-4-6)(?:-thinking)?$/i.test(family)) return { context: 250000, output: 64000 }
   if (/^gemini-3\.5-flash$/i.test(family)) return { context: 1048576, output: 65536 }
   if (/^gemini-3\.1-flash-lite$/i.test(family)) return { context: 1048576, output: 65535 }
-  // Gemini 4 Hydrogen: Google's own API listing (models.dev's google provider)
-  if (/^gemini-4-hydrogen$/i.test(family)) return { context: 1048576, output: 65536 }
+  // models.dev's google catalog lists the same limits for Hydrogen and Neon.
+  if (/^gemini-4-(?:hydrogen|neon)$/i.test(family)) return { context: 1048576, output: 65536 }
   if (/^gpt-oss-120b$/i.test(family)) return { context: 131072, output: 32768 }
   return undefined
 }

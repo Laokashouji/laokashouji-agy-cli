@@ -916,6 +916,27 @@ test("Gemini 4 Carbon（Ultra）：会话开放就列出，limit 是 Antigravity
   })
 })
 
+test("Gemini 4 Neon：会话开放就列出，limit 是 1M/65536 且保留四档 effort", async () => {
+  const neonRows = [
+    ["gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"],
+    ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
+    ["gemini-4-neon-medium", "Gemini 4 Neon (Medium)"],
+    ["gemini-4-neon-low", "Gemini 4 Neon (Low)"],
+  ]
+  const rows = [...BASE_MODEL_ROWS, ...neonRows]
+  await withKit({ modelsBehavior: { stdout: modelsOutput(rows) }, offeredModels: [
+    ...neonRows,
+    ["gemini-4-argon-high", "Gemini 4 Argon (High)"],
+  ] }, async (kit) => {
+    await kit.models()
+    await settle(kit)
+    const after = await kit.models()
+    assert.ok(after["gemini-4-neon"], "Neon 应列出")
+    assert.deepEqual(JSON.parse(JSON.stringify(after["gemini-4-neon"].limit)), { context: 1048576, output: 65536 })
+    assert.deepEqual(Object.keys(after["gemini-4-neon"].variants ?? {}).sort(), ["high", "low", "medium", "xhigh"])
+  })
+})
+
 // @jiangnan_ (X, agy 1.5.9): Orchestrator through the bridge is its planner
 // alone, since the Hydrogen handoff needs agy's own tools (tools: []).
 const ORCH_ROWS = [
