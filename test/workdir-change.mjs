@@ -1,7 +1,7 @@
 // Claude Code's Bash tool persists working directory changes across calls, so a
 // bare `cd <other-dir>` emits a new `Primary working directory: <other-dir>`
 // reminder and causes Magpie to send an updated `x-magpie-work-dir` header.
-// Because `agy` runs with `tools: []` in its own temporary workspace and every
+// Because `agy` runs in its own isolated temporary workspace and every
 // tool executes on the caller side, changing `x-magpie-work-dir` mid-session
 // must keep the live (or parked) `agy` session instead of killing it and
 // truncating history to the 112 KiB ACP replay budget.
@@ -48,9 +48,12 @@ function dirHeaders(dir) {
   return { headers: { "x-magpie-work-dir": encodeURIComponent(dir) } }
 }
 
-function addDirOf(spawn) {
-  const idx = spawn.args.indexOf("--add-dir")
-  return idx >= 0 ? spawn.args[idx + 1] : null
+function assertSessionDirectory(kit, spawnIndex, workDir, stateFile = path.join(kit.tmp, "state", "magpie-agy-bridge", "sessions.json")) {
+  const spawn = kit.acpSpawns[spawnIndex]
+  assert.ok(!spawn.args.includes("--add-dir"))
+  assert.notEqual(spawn.cwd, workDir)
+  const { entries } = JSON.parse(fs.readFileSync(stateFile, "utf8"))
+  assert.equal(entries.find(entry => entry.workspace === spawn.cwd)?.workDir, path.resolve(workDir))
 }
 
 async function withKit(options, fn) {
@@ -84,7 +87,7 @@ test("mid-turn tool result with changed x-magpie-work-dir keeps the live session
     const first = await readSse(await kit.request(body, dirHeaders(dirA)))
     assert.equal(first.stopReason, "tool_use")
     assert.equal(kit.acpSpawns.length, 1)
-    assert.equal(addDirOf(kit.acpSpawns[0]), path.resolve(dirA))
+    assertSessionDirectory(kit, 0, dirA)
 
     const next = continueWithToolResults(body, first, () => "tests passed")
     next.messages.at(-1).content.push({
@@ -206,7 +209,7 @@ test("compaction fork and compacted continuation stay in the live session after 
   })
 })
 
-test("parked session resumes in its original workspace and --add-dir even when x-magpie-work-dir changed", async () => {
+test("parked session resumes in its original workspace with its original directory metadata even when x-magpie-work-dir changed", async () => {
   await withKit({ env: { AGY_BRIDGE_MAX_PROCS: "1" }, sessionResume: true }, async (kit) => {
     const dirA = makeDir(kit, "park-a")
     const dirB = makeDir(kit, "park-b")
@@ -231,7 +234,7 @@ test("parked session resumes in its original workspace and --add-dir even when x
     await readSse(await kit.request(baseBody({ system, messages: msgA1 }), dirHeaders(dirA)))
     assert.ok(sessionA)
     const workspaceA = kit.acpSpawns[0].cwd
-    assert.equal(addDirOf(kit.acpSpawns[0]), path.resolve(dirA))
+    assertSessionDirectory(kit, 0, dirA)
 
     // Evict conversation A so it gets parked in sessions.json
     await readSse(await kit.request(baseBody({ system, messages: [{ role: "user", content: "conversation B filler" }] }), dirHeaders(dirB)))
@@ -250,7 +253,7 @@ test("parked session resumes in its original workspace and --add-dir even when x
     assert.equal(resumes.length, 1, "must resume parked session instead of opening a fresh one")
     assert.equal(resumes[0].params.sessionId, sessionA)
     assert.equal(kit.acpSpawns[2].cwd, workspaceA, "resumed agy must stay in original workspace")
-    assert.equal(addDirOf(kit.acpSpawns[2]), path.resolve(dirA), "resumed agy must keep original --add-dir for prompt cache")
+    assertSessionDirectory(kit, 2, dirA)
   })
 })
 
@@ -298,8 +301,8 @@ test("two separate fresh conversations with different x-magpie-work-dir still ge
     await readSse(await kit.request(body, dirHeaders(dirB)))
 
     assert.equal(kit.acpSpawns.length, 2)
-    assert.equal(addDirOf(kit.acpSpawns[0]), path.resolve(dirA))
-    assert.equal(addDirOf(kit.acpSpawns[1]), path.resolve(dirB))
+    assertSessionDirectory(kit, 0, dirA)
+    assertSessionDirectory(kit, 1, dirB)
   })
 })
 
@@ -361,7 +364,7 @@ test("legacy parked session hashed with workDirNote still resumes after upgrade"
       assert.equal(resumes.length, 1, "must resume legacy parked session instead of rebuilding")
       assert.equal(resumes[0].params.sessionId, sessionA)
       assert.equal(newHost.acpSpawns[0].cwd, expectedWorkspace)
-      assert.equal(addDirOf(newHost.acpSpawns[0]), path.resolve(dirA))
+      assertSessionDirectory(newHost, 0, dirA, stateFile)
     })
   })
 })

@@ -332,7 +332,8 @@ test("已验证可用的 SQLite 库遇单轮瞬态锁库回退后，下一正常
 })
 
 test("回退估算期间 agy 内部压缩导致 end_turn 窗口骤降时，contextAnchor 同步下调而不滞留在压缩前 500k", { skip: !openSqlite }, async () => {
-  await withKit({}, async (kit) => {
+  // The fixture scripts one prompt for each measured turn.
+  await withKit({ env: { AGY_BRIDGE_SEED_REPLAY: "0" } }, async (kit) => {
     const convDir = path.join(kit.home, ".gemini", "antigravity-cli", "conversations")
     fs.mkdirSync(convDir, { recursive: true })
 

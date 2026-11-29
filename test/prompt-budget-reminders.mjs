@@ -7,7 +7,8 @@ function utf8Bytes(text) {
 }
 
 async function captureFirstPrompt(body, env = {}) {
-  const kit = await createBridgeKit({ env })
+  // Exercise the single-prompt clipping path.
+  const kit = await createBridgeKit({ env: { ...env, AGY_BRIDGE_SEED_REPLAY: "0" } })
   let sent = ""
   try {
     kit.defaultPrompt = async (agent) => {

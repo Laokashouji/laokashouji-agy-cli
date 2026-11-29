@@ -226,7 +226,7 @@ test("多步工具回合：各步 output 之和不超过 ACP 累计 outputTokens
 // ------------------------------------------------------------------ 25 步固定案例
 
 test("25 步/74 工具/累计 4,775,934：各步窗口有界、原始累计保留、求和不守恒反例", async () => {
-  await withKit({}, async (kit) => {
+  await withKit({ env: { AGY_BRIDGE_SEED_REPLAY: "0" } }, async (kit) => {
     const rounds = Array.from({ length: 24 }, (_unused, index) => (index < 22 ? 3 : 4))
     assert.equal(rounds.reduce((sum, value) => sum + value, 0), 74)
     let agentSawResults = 0
@@ -707,7 +707,8 @@ test("校准系数被夹在 [0.5, 1.5]；工具步以实测窗口为准，系数
 // agy 自己压缩上下文后，实测窗口远小于客户端历史的估算：按估算乘系数（最低 0.5）
 // 仍会把 agy 已经丢掉的大半报成占用。
 test("agy 压缩过的会话，工具步沿用实测窗口，不按客户端整段历史估算", async () => {
-  await withKit({}, async (kit) => {
+  // The fixture scripts one prompt for each measured turn.
+  await withKit({ env: { AGY_BRIDGE_SEED_REPLAY: "0" } }, async (kit) => {
     const base = await padBodyToTokens(kit, baseBody({ messages: [{ role: "user", content: "long conversation" }] }), 40_000)
     kit.prompts.push(async (agent) => {
       await agent.text("first")
@@ -1020,7 +1021,7 @@ test("LRU 淘汰后 resume 的 agy 跑在原 session 的目录里（agy 的缓�
       const spawn = kit.acpSpawns[item.spawn]
       assert.equal(item.params.cwd, spawn?.cwd ?? item.params.cwd)
     }
-    assert.ok(fs.existsSync(path.join(a, ".agents", "agents")), "目录被删后应重新建好")
+    assert.ok(fs.existsSync(path.join(a, "AGENTS.md")) && fs.existsSync(path.join(a, ".agents", "hooks.json")), "目录被删后应重新建好")
   })
 })
 
@@ -1375,7 +1376,7 @@ test("单次生成串行派发多工具 + WAL 关库：续接工具不虚增账�
 })
 
 test("SQLite 空表回退（.pb 冷启动）+ maxInitialPromptBytes（112KiB）历史裁剪：窗口按送达裁剪值封顶，且次轮记住空库不再空等 1s", { skip: !openSqlite }, async () => {
-  await withKit({}, async (kit) => {
+  await withKit({ env: { AGY_BRIDGE_SEED_REPLAY: "0" } }, async (kit) => {
     const convDir = path.join(kit.home, ".gemini", "antigravity-cli", "conversations")
     fs.mkdirSync(convDir, { recursive: true })
     kit.prompts.push(async (agent) => {
