@@ -93,7 +93,9 @@ agy 连接 `--ide-mcp-port` 时会运行 `nc 127.0.0.1 <端口>`。插件在 agy
   Google 那边完成，插件不直接请求 Google。每条结果的标题是来源的域名，链接是 Google 的
   跳转地址（agy 给出的就是这样），正文是摘要里引用这个来源的句子。按账号搜索时，用的是
   这个账号的 agy 登录。`search_web` 失败、没有运行，或运行了但没留下可读的来源时，
-  搜索返回错误并说明是哪一种（0.1.160 起）。
+  搜索返回错误并说明是哪一种（0.1.160 起）。agy 没有搜索、而是以它自己的提示结束这一轮时，错误带上提示对应的
+  状态：额度或 AI 积分用完为 429（agy 给出恢复时间时作为 `retryAfter`），未登录为 401，账号被停用、待验证或
+  被拒绝为 403，繁忙为 503。遇到 401、403、429 时，Magpie 会让这个账号暂停搜索，改用下一个账号（0.1.170 起）。
 - **额度查看**：在 Magpie 里查看 agy 订阅的用量窗口。每个模型的窗口（它所在额度池用得最多的那个）也是 Magpie 路由给这个模型排账号的依据：路由组按剩余额度排它，额度池用完的模型会让给下一个成员。agy 的 `/usage` 报告不带账号套餐，所以不显示套餐。
 
 ## 助手预填（assistant prefill）
@@ -242,6 +244,13 @@ macOS 上，以 LaunchDaemon 方式运行的 Magpie 不在你的登录会话里�
 
 ## 环境变量
 
+插件从 magpie 的进程里拿到这些变量，所以要在 magpie 启动之前设好，改了之后重启 magpie 才生效：
+
+- 在终端里运行 `magpie serve`：启动前先 `export AGY_BRIDGE_PRECHECK_CANCEL=0`；用 Docker 时写成 `-e AGY_BRIDGE_PRECHECK_CANCEL=0`。
+- macOS 上的 Magpie 应用（从访达、程序坞或登录时打开）：运行 `launchctl setenv AGY_BRIDGE_PRECHECK_CANCEL 0`，然后退出应用再打开。写在 `~/.zshrc` 里的 `export` 到不了应用；`launchctl setenv` 在重启电脑后失效，需要再设一次。
+- Windows：设成用户环境变量（系统属性 › 环境变量，或 `setx AGY_BRIDGE_PRECHECK_CANCEL 0`），然后从托盘退出 magpie 再打开。
+- `magpie daemon install` 装的服务目前不会带上这些变量。只能手动编辑服务文件：macOS 是 `~/Library/LaunchAgents/com.yetone.magpie.serve.plist` 的 `EnvironmentVariables`，Linux 是在 `~/.config/systemd/user/magpie.service` 里加一行 `Environment="AGY_BRIDGE_PRECHECK_CANCEL=0"` 再 `systemctl --user daemon-reload`；然后 `magpie daemon restart`。再次运行 `magpie daemon install` 会重写这个文件，手动加的内容会丢掉。
+
 | 变量 | 默认值 | 作用 |
 |---|---|---|
 | `AGY_PATH` | 按 PATH 查找 | 指定 agy 可执行文件 |
@@ -255,6 +264,7 @@ macOS 上，以 LaunchDaemon 方式运行的 Magpie 不在你的登录会话里�
 | `AGY_BRIDGE_IDLE_MS` | 600000 | 进程空闲多久后回收（会话仍可续接） |
 | `AGY_BRIDGE_SPARE` | 开启 | 每个账号预先启动一个备用 agy（只启动、不建会话，不发任何请求），新对话直接用它，省掉 agy 的启动时间；设为 `0` 关闭 |
 | `AGY_BRIDGE_STATELESS_REUSE` | 开启 | 不流式、不带工具、只有一条消息的请求（识图、起标题），在已答完一个这类请求的空闲 agy 里新开会话，省掉 agy 首次建会话的几秒；那条旧对话再有下一轮时重放历史。同一个不带工具的开头再次发来（流式或不流式），在它自己空闲的 agy 里新开会话。设为 `0` 关闭 |
+| `AGY_BRIDGE_PRECHECK_CANCEL` | 开启 | 设为 `0` 时，安全初筛限流并改交复审后，本轮继续运行 |
 | `AGY_BRIDGE_RESUME_TTL_MS` | 21600000 | 回收后的会话可续接的时长（6 小时） |
 | `AGY_BRIDGE_STATE_FILE` | `$XDG_STATE_HOME/magpie-agy-bridge/sessions.json` | 会话状态文件路径 |
 | `AGY_BRIDGE_IDE_CALL_DEADLINE_MS` | 150000 | 工具运行超过该时间仍未结束时，先返回 "still running" |
@@ -357,6 +367,16 @@ URL、`/learn.`、`/Learn`、`` `/learn` `` 和 `/skill:learn` 在 agy 看来不
   结尾是 "⚠ Our servers are experiencing high traffic right now …"（Google 这个模型暂时没有
   余量，agy 的重试也都碰上了 503）时，按 `overloaded_error`（非流式为 HTTP 503）结束本轮，
   不让账号歇着，magpie 会再试或改问别处。（由 ifccod 发现并移植自他的补丁。）
+  结尾是 "⚠ UNAUTHENTICATED (code 401): …" 或 "⚠ Authentication expired. Please log back in." 时
+  （常见于长驻 `agy acp` 进程在整小时 OAuth 刷新窗口仍持有旧内存 token），若尚未向客户端发出正文或工具调用，
+  插件会销毁旧进程并在新进程上自动重放一次以加载最新凭证；若仍失败或已产生部分输出，
+  则以 `authentication_error`（状态码 401）结束本轮并丢弃该进程，不再当作正常回复返回。
+- **安全预检限流**：只有 agy 记下初筛本身被限流（429）并改交复审时，插件才取消本轮，返回
+  `rate_limit_error`（非流式为 HTTP 429），并带上初筛日志里的重置时间（如有）。如果同一轮 agy 的额度用完提示
+  已带上重置时间，或重置时间在下一段到齐，就优先返回该提示。其他初筛失败只计数。有监控活动的轮次会按账号和会话记录
+  初筛、复审、限流改交及其他改交的次数。
+  只有一个 agy 账号时，账号歇着期间，请求会改交其他可用提供方。如果没有可用提供方，请求会直接失败，直到账号恢复。
+  单账号用户可设 `AGY_BRIDGE_PRECHECK_CANCEL=0` 关闭取消，但初筛限流期间 agy 会把每一步改交大模型复审，额度消耗更快。
 - **回复只有思考、没有正文也没有工具调用**（billion-context 报 "the turn degenerated
   again after the continuation nudge"）：模型的一次回复空了时，agy 会写一行
   "⚠ Model produced invalid output." 并重试；重试也空时，agy 以正常结束收尾。插件不把这样
