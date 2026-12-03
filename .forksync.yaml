@@ -1,0 +1,40 @@
+# forksync configuration — powered by https://github.com/Laokashouji/forksync
+version: 1
+name: laokashouji-agy-cli
+
+upstream:
+  url: https://github.com/magpie-community/plugins.git
+  branch: main
+  strategy: subtree
+  prefix: packages/agy-cli
+  versionFile: package.json
+
+fork:
+  originRemote: origin
+  branch: main
+  mirrorUpstreamBranch: upstream
+  githubRepo: Laokashouji/laokashouji-agy-cli
+  invariantsDoc: FORK.md
+  commitMessage: "同步上游 agy-cli {targetVersion}"
+  adaptCommitMessage: "fix(agy-cli): 适配上游 {targetVersion}"
+
+verify:
+  commands:
+    - name: bun-test
+      run: |
+        BUN_BIN="$(command -v bun || ls -d "$HOME"/.cache/magpie/bun/*/magpie-bun 2>/dev/null | sort -V | tail -1)"
+        test -x "$BUN_BIN" || { echo "bun or magpie-bun not found" >&2; exit 1; }
+        AGY_BRIDGE_STORED_SIGNIN=skip "$BUN_BIN" test
+
+publish:
+  mode: direct-push
+  closeFailureIssueLabels:
+    - sync-failed
+
+ai:
+  rules:
+    - "保留上游新能力以及 FORK.md 中记录的全部 fork 修复。"
+    - "package.json 版本号沿用上游，不要自创版本号。"
+    - "不得通过削弱或删除上游测试断言来迁就通过。"
+    - "若某项 fork 修复已被上游完整原生实现，可清理冗余代码并同步更新 FORK.md。"
+    - "严禁执行 magpie plugin update，仅同步 GitHub 仓库。"

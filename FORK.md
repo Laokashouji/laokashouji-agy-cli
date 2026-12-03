@@ -22,6 +22,6 @@ magpie plugin add github:Laokashouji/laokashouji-agy-cli
 
 ## 与上游同步
 
-日常由定时任务每天自动拉取上游新提交并运行全量 `bun test`；遇到合并冲突或测试失败时由 AI 自动解冲突并复跑测试，全量通过后自动推送 `main` 与 `upstream`。
+本仓库已接入通用框架 [forksync](https://github.com/Laokashouji/forksync)（配置位于仓库根目录 `.forksync.yaml`）：日常由轻量巡检拉取上游新提交并在隔离 worktree 中合并、跑全量 `bun test`，无冲突时直接推送 `main` 与 `upstream`；仅在遇到合并冲突或测试失败时交由 AI 解冲突并经 `forksync publish` 门禁复验后推送。
 
 仓库内的 `.github/workflows/sync-upstream.yml` 保留为手动触发（`workflow_dispatch`）的备用入口。`upstream` 分支是上游 `packages/agy-cli` 目录的原样历史。
