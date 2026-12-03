@@ -3,7 +3,7 @@
 这是 Magpie 社区插件 agy-cli（`@magpie-community/opencode-agy-cli-auth`）的修改版，代码来自 [magpie-community/plugins](https://github.com/magpie-community/plugins) 的 `packages/agy-cli` 目录，额外包含以下修复：
 
 - Claude Code 压缩上下文后，继续沿用原来的 agy 会话，不再新开会话。
-- 用量按 agy 实际测得的上下文窗口计算。
+- 上游自 `0.1.200` 起用 SQLite 记录的实测窗口估算后续工具步。Fork 也使用单次模型调用返回的精确用量校准窗口，并在 Claude Code 压缩后按新历史重新计算后续增量。
 - 对话中途切换工作目录（如 Claude Code 执行裸 `cd` 导致 `x-magpie-work-dir` 变化）时，继续沿用原来的 agy 会话，不再销毁会话并截断历史。
 - SQLite 步级用量（`gen_metadata`）在同次生成拆出带文本/思考的后续工具响应、agy 内部压缩使 ACP 累计大于库内记录，或已验证可用库出现单轮瞬态回退时，不再永久关闭进程级读取；已回退估算时若 `end_turn` 窗口显著缩水则同步下调 `contextAnchor`。
 - 上游自 `0.1.152` 起将 `sessions.json` 持久化上限提高到 256。fork 支持通过 `AGY_BRIDGE_MAX_PARKED` 设置上限，并优先保留有状态对话，一次性/无状态请求（如后台摘要、记忆蒸馏）不挤占长会话的 `sessions.json` 与进程池 `evictLRU` 名额，且采用更短的空闲回收时间（`AGY_BRIDGE_EPHEMERAL_IDLE_MS`，默认 60s）。

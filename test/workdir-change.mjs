@@ -257,6 +257,37 @@ test("parked session resumes in its original workspace with its original directo
   })
 })
 
+test("a parked conversation in another directory resumes only with the same native search capability", async () => {
+  for (const keepSearch of [true, false]) {
+    await withKit({
+      env: { AGY_BRIDGE_MAX_PROCS: "1" }, sessionResume: true,
+      pluginInput: { magpie: { askedOnlySearches: true } },
+    }, async (kit) => {
+      const dirA = makeDir(kit, "search-a")
+      const dirB = makeDir(kit, "search-b")
+      const body = baseBody()
+      const tools = [...body.tools, { type: "web_search_20250305", name: "web_search" }]
+      const sessions = []
+      kit.defaultPrompt = async (agent) => {
+        sessions.push(agent.sessionId)
+        await agent.text("reply")
+        return { stopReason: "end_turn", usage: USAGE }
+      }
+      const first = await readSse(await kit.request({ ...body, tools }, dirHeaders(dirA)))
+      await readSse(await kit.request({ ...body, messages: [{ role: "user", content: "other conversation" }] }, dirHeaders(dirB)))
+      const next = await readSse(await kit.request({
+        ...body, tools: keepSearch ? tools : body.tools,
+        messages: [...body.messages, { role: "assistant", content: first.content }, { role: "user", content: "continue" }],
+      }, dirHeaders(dirB)))
+      assert.equal(next.stopReason, "end_turn")
+      assert.equal(sessions.length, 3)
+      assert.notEqual(sessions[1], sessions[0])
+      assert.equal(sessions[2] === sessions[0], keepSearch)
+      assert.equal(kit.acpLog.filter(item => item.method === "session/resume").length, keepSearch ? 1 : 0)
+    })
+  }
+})
+
 test("genuine system prompt change still drops the live session with reason instructions", async () => {
   await withKit({}, async (kit, stderr) => {
     const dirA = makeDir(kit, "sys-a")

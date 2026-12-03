@@ -152,7 +152,10 @@ test("同一生成拆出带 thinking/text 的后续 tool_use 时不误杀 stepUs
     assert.equal(proc.stepUsageTrusted, true, "同次生成带文本拆包不应关闭 stepUsageTrusted")
     assert.deepEqual(plain(responses.map((r) => r.usage)), [
       { input_tokens: 496_147, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 846, output_tokens_details: { thinking_tokens: 127 } },
-      { input_tokens: 0, cache_read_input_tokens: 496_147, cache_creation_input_tokens: 0, output_tokens: 0 },
+      {
+        input_tokens: 0, cache_read_input_tokens: 496_147, cache_creation_input_tokens: 0, output_tokens: 0,
+        magpie_estimated: { input_tokens: 0, cache_read_input_tokens: 496_147, cache_creation_input_tokens: 0, output_tokens: 0 },
+      },
       { input_tokens: 2288, cache_read_input_tokens: 498_947, cache_creation_input_tokens: 0, output_tokens: 180, output_tokens_details: { thinking_tokens: 60 } },
       { input_tokens: 2515, cache_read_input_tokens: 502_236, cache_creation_input_tokens: 0, output_tokens: 300, output_tokens_details: { thinking_tokens: 90 } },
     ])
