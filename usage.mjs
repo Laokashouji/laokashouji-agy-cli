@@ -81,14 +81,36 @@ const VERIFY_REFUSAL = /please verify your account in your browser to continue|v
 // for the Antigravity and Gemini CLI routes.
 export const VERIFY_ADVICE = "this Google account needs to be verified"
 
+// The validation link of Google's google.rpc.Help detail, as Gemini CLI's
+// classifyValidationRequiredError takes it (and magpie's
+// provider.Verification): the first of its links that isn't the "Learn
+// more" one, which is on support.google.com. Only in a VALIDATION_REQUIRED
+// body: another error's Help links (an API to enable) are not a way to
+// verify.
+function helpLinkIn(said) {
+  if (!/VALIDATION_REQUIRED/.test(said)) return ""
+  for (const [object] of said.matchAll(/\{[^{}]*"url"\s*:\s*"https:\/\/[^"]+"[^{}]*\}/g)) {
+    const url = /"url"\s*:\s*"(https:\/\/[^"\s\\<>]+)"/.exec(object)?.[1] || ""
+    const description = /"description"\s*:\s*"([^"]*)"/.exec(object)?.[1] || ""
+    if (!url || /^\s*learn more\s*$/i.test(description)) continue
+    try {
+      if (new URL(url).hostname === "support.google.com") continue
+    } catch {
+      continue
+    }
+    return url
+  }
+  return ""
+}
+
 // verifyLinkIn is the https link agy's output or log gives to verify the
-// account at, "" when it gives none: taken as Gemini CLI takes it, the
-// validation_link before the validation_url, else the link agy prints after
-// "continue:", else an accounts.google.com one.
+// account at, "" when it gives none: the validation_link before the
+// validation_url, else the Help detail's link (helpLinkIn), else the link
+// agy prints after "continue:", else an accounts.google.com one.
 export function verifyLinkIn(output) {
   const said = String(output ?? "").replace(/\\u0026/g, "&").replace(/&amp;/g, "&")
   const named = (key) => new RegExp(`"?${key}"?\\s*[:=]\\s*"?(https://[^\\s"'\\\\<>]+)`, "i").exec(said)?.[1]
-  const link = named("validation_?link") || named("validation_?url") ||
+  const link = named("validation_?link") || named("validation_?url") || helpLinkIn(said) ||
     /in your browser to continue:\s*(https:\/\/[^\s"'\\<>]+)/i.exec(said)?.[1] ||
     /(https:\/\/accounts\.google\.com\/[^\s"'\\<>]+)/i.exec(said)?.[1] || ""
   const trimmed = link.replace(/[).,;\]}]+$/, "")
@@ -100,13 +122,41 @@ export function verifyLinkIn(output) {
   }
 }
 
+// agy's eligibility check, which runs when agy starts and at sign-in, asks
+// in these words and prints the link; a model call's refusal is the bare
+// "Verification Required"
+const VERIFY_AT_SIGN_IN = /please verify your account in your browser to continue|verification required\. please complete verification|eligibility check failed:[^\n]*verify your account/i
+
+export function verifyAskedAtSignIn(text) {
+  return VERIFY_AT_SIGN_IN.test(String(text ?? ""))
+}
+
 // verifyRefused is what the agent is told when Google wants the account
 // verified: with the link to do it at when agy gave one, else where to go.
-export function verifyRefused(link) {
-  const said = "Google wants this account verified before Antigravity serves it again (agy: \"Verification Required\")"
-  return link
-    ? `${said} — ${VERIFY_ADVICE}: open ${link} in a browser signed in to it, verify it, then try again`
-    : `${said} — ${VERIFY_ADVICE}: open the Antigravity app, or run \`agy\` in a terminal, signed in to it and do what it asks, then try again`
+//
+// Asked on a model call (request), Google's 403 VALIDATION_REQUIRED
+// reaches agy 1.5.21 as "Verification Required" alone: its
+// CustomUserErrorMessageFromHTTPError keeps only the reason, and its log
+// line only Google's message, so neither carries the link. agy's own
+// sign-in check doesn't ask then, and `agy` in a terminal can answer on
+// the same account (0xiaoge0 on X, 12-03: Codex's requests to
+// gemini-4-neon at high refused, agy in a terminal at Medium answering).
+// So "run agy in a terminal" verifies nothing there. `google` is
+// Google's own words from agy's log, when it logged them.
+export function verifyRefused(link, { request = false, google = "" } = {}) {
+  // Google's message, without a body agy logged after it
+  const words = String(google ?? "").split(/:?\s*\{/)[0].replace(/\s+/g, " ").trim().slice(0, 300)
+  const said = "Google wants this account verified before Antigravity serves it again (agy: \"Verification Required\"" +
+    (words ? `; Google: "${words}"` : "") + ")"
+  if (link) return `${said} — ${VERIFY_ADVICE}: open ${link} in a browser signed in to it, verify it, then try again`
+  if (!request) {
+    return `${said} — ${VERIFY_ADVICE}: open the Antigravity app, or run \`agy\` in a terminal, signed in to it and do what it asks, then try again`
+  }
+  return `${said} — ${VERIFY_ADVICE}, and agy passed on no link to do it at. Google asked on this model request, ` +
+    "not at sign-in, so signing in again won't show it, and `agy` in a terminal can still answer on the same account. " +
+    "Verify where Google shows the link when it asks: the Antigravity app or Gemini CLI, signed in to this account. " +
+    "If `agy` in a terminal answers this model, Google may be turning away this request rather than the account: " +
+    "try a lower reasoning level or a new conversation."
 }
 
 // agyRefusal is what to tell the user when agy's output says Google turned
@@ -639,6 +689,11 @@ export async function fetchUsage(agy, {
   // the folder agy reads in place of ~/.gemini when the app's gateway is on
   // there: { gateway, dir } (index.mjs's usageGeminiDir)
   geminiDir = async () => ({ gateway: false, dir: null }),
+  // agy -p /usage alone: an eligibility refusal stands, and neither agy acp
+  // nor agy's TUI (servedQuota) is started for it. magpie asks so for the
+  // one reading it makes, when the user asks for it: agy's own /usage, run
+  // headless, and nothing else (plugins#1824)
+  printOnly = false,
 } = {}) {
   if (!agy) throw new UsageError(NO_AGY)
   const folder = await geminiDir(agy)
@@ -718,7 +773,7 @@ export async function fetchUsage(agy, {
       ? text(report.error) || text(report.response)
       : result.stderr + "\n" + result.stdout
     const failure = commandFailure(said)
-    if (failure.ineligible) {
+    if (failure.ineligible && !printOnly) {
       const served = await servedQuota(agy, folder, options)
       if (served) return served
     }
@@ -777,7 +832,7 @@ export const NO_AGY = "agy CLI not found. Sign in to this account again in magpi
 const NEEDS_SIGN_IN = "Sign in again from this account's Sign in in magpie, or run `agy` in a terminal; magpie doesn't run agy for usage until then."
 
 // what usage says while agy's access token is due to be renewed (below)
-export const DUE_FOR_RENEWAL = "agy's sign-in is due to be renewed, and agy renews it itself on this account's next chat; the quota is read after that. " +
+export const DUE_FOR_RENEWAL = "agy's sign-in is due to be renewed, and agy renews it itself on this account's next chat; refresh usage again after that chat to read the quota. " +
   "magpie doesn't run agy just for usage meanwhile: a renewal that fails there can open a Google sign-in in the browser."
 
 // what usage says while agy is still reading, past what the caller waits
@@ -795,7 +850,8 @@ export const STILL_READING = "agy is still reading this account's quota (its own
 //   when it runs, and when that renewal fails, even for a moment (DNS at
 //   startup, a slow keyring), agy starts its own Google sign-in, which on
 //   Windows opens the browser past every shim (plugins#1234). agy's chats
-//   renew it; the quota is read once they have (DUE_FOR_RENEWAL). The
+//   renew it; a refresh after one reads the quota (DUE_FOR_RENEWAL):
+//   nothing reads it by itself once a chat has renewed the token. The
 //   plugin never renews it, nor asks Google itself.
 // - an explicit authentication rejection, or an ended token hanging silently
 //   or with sign-in talk, blocks further background runs for that credential.
@@ -811,11 +867,33 @@ export const STILL_READING = "agy is still reading this account's quota (its own
 // Magpie waits 20 seconds for a usage call; agy's own read can take
 // longer (fetchUsage). A call waits waitMs at most and then says agy is
 // still reading (STILL_READING); the read goes on to its own deadline, and
-// what it reads with nobody waiting is kept for the next call (taken once,
-// within LATE_KEPT_MS), so the next refresh shows it without running agy
-// again. A failure is held as any other is.
+// what it reads with nobody waiting is kept until the next call takes it:
+// nothing reads usage in the background (0.1.186), so a refresh is the only
+// reader, and "It shows on the next refresh" holds however long the user
+// takes to refresh again (#1877). The next call:
+// - within LATE_FRESH_MS takes it as its answer, without running agy again;
+// - later reads again, and answers with the kept reading in place of
+//   STILL_READING when agy is slow again: a reading of minutes or hours
+//   ago, with its windows' reset times, says more than "still reading".
+// It is let go when it can no longer be right, or isn't this account's:
+// once one of its windows has reset (its use then says too much), and at
+// LATE_KEPT_MS at most, the shortest window agy reports (5h), for a reading
+// with no reset time; when the sign-in changes (another account, signed
+// out or ended) or another agy is found; and when a read after it fails,
+// which is then what the account shows (held as any other failure is).
 const CALL_WAIT_MS = 17_000
-const LATE_KEPT_MS = 3 * 60 * 1000
+const LATE_FRESH_MS = 3 * 60 * 1000
+const LATE_KEPT_MS = 5 * 60 * 60 * 1000
+
+// until when a reading taken at `at` can be kept (above)
+function keptUntil(reply, at) {
+  let until = at + LATE_KEPT_MS
+  for (const w of reply?.windows ?? []) {
+    const reset = Date.parse(w?.resetsAt ?? "")
+    if (Number.isFinite(reset)) until = Math.min(until, reset)
+  }
+  return until
+}
 
 export function createUsageReader(resolveAgy, options = {}) {
   const { signIn = () => storedSignIn(), now = () => Date.now(), waitMs = CALL_WAIT_MS, onSettled = () => {}, ...fetchOptions } = options
@@ -832,12 +910,14 @@ export function createUsageReader(resolveAgy, options = {}) {
     if (!outcome.error) {
       const result = { ...structuredClone(outcome.result), signIn: saidExpired ? "renewed" : "kept" }
       held = null
+      late = null
       saidExpired = false
       return result
     }
     const error = outcome.error
     const message = error instanceof UsageError ? error.message : "agy usage query failed. Check the CLI and temporary-directory permissions."
     if (error?.kind === "cancel") return { windows: [], error: message, signIn: "kept" }
+    late = null
     const output = String(error.output ?? "")
     const auth = error?.kind === "auth" || error?.kind === "timeout" && stored?.state === "present" && stored.expired &&
       (!output.trim() || SIGN_IN_TALK.test(withoutDiagnostics(output)))
@@ -851,25 +931,33 @@ export function createUsageReader(resolveAgy, options = {}) {
     if (auth) saidExpired = true
     return { windows: [], error: heldError(held, at), signIn: auth ? "expired" : "kept" }
   }
-  return async () => {
+  // printOnly: agy -p /usage alone (fetchUsage); such a call never joins
+  // or takes a read that could have gone on to agy acp or agy's TUI
+  return async ({ printOnly = false } = {}) => {
     const asked = Date.now()
     let stored
     try { stored = await signIn() } catch { stored = { state: "unknown" } }
     const why = cannotSignIn(stored)
+    // signed out or ended: a reading kept from before isn't kept
+    if (why || isDead(stored)) late = null
     // out of this process's reach, signing in again here mends nothing
     if (why && stored?.state === "unreachable") return { windows: [], error: `${why}.`, signIn: "expired" }
     if (why) return expired(why)
     if (isDead(stored)) return expired("agy's sign-in no longer works")
     const key = stored?.state === "present" ? stored.fp : "unknown"
     const agy = resolveAgy()
+    // another sign-in or another agy, or past what it can be kept for
+    if (late && (late.key !== key || late.agy !== agy || now() >= late.until)) late = null
     if (!agy) return { windows: [], error: NO_AGY, signIn: "kept" }
-    // read while nobody waited: this call's answer, once
-    if (late && late.key === key && late.agy === agy && now() - late.at < LATE_KEPT_MS) {
-      const { reply } = late
+    // a reading kept for a printOnly call is any read's; one a read that
+    // could fall back made is no printOnly call's (it runs agy -p alone)
+    const keptFor = () => late && late.key === key && late.agy === agy && (late.printOnly || !printOnly) && now() < late.until ? late : null
+    // read while nobody waited, minutes ago: this call's answer, once
+    const kept = keptFor()
+    if (kept && now() - kept.at < LATE_FRESH_MS) {
       late = null
-      return reply
+      return structuredClone(kept.reply)
     }
-    late = null
     // a failure held for another agy (gone, another found since, or this
     // one updated in place) isn't this one's
     const binary = await binaryKey(agy)
@@ -877,7 +965,8 @@ export function createUsageReader(resolveAgy, options = {}) {
     if (held && held.key === key && held.agy === agy && held.binary === binary && at < held.until) {
       return { windows: [], error: heldError(held, at), signIn: held.auth ? "expired" : "kept" }
     }
-    let read = pending.get(agy)
+    const reading = printOnly ? agy + "\0print" : agy
+    let read = pending.get(reading)
     if (!read) {
       // an access token that has ended or ends within two minutes, with a
       // refresh token: agy isn't run (plugins#1234, above)
@@ -885,15 +974,18 @@ export function createUsageReader(resolveAgy, options = {}) {
         return { windows: [], error: DUE_FOR_RENEWAL, signIn: "kept" }
       }
       const entry = { waiting: 0 }
-      entry.done = fetchUsage(agy, fetchOptions).then(result => ({ result }), error => ({ error })).then((outcome) => {
-        if (pending.get(agy) === entry) pending.delete(agy)
+      entry.done = fetchUsage(agy, { ...fetchOptions, printOnly }).then(result => ({ result }), error => ({ error })).then((outcome) => {
+        if (pending.get(reading) === entry) pending.delete(reading)
         const reply = settle(outcome, { agy, binary, key, stored })
         // nobody waits for it any more: the next call takes it
-        if (entry.waiting === 0 && !outcome.error) late = { key, agy, reply, at: now() }
+        if (entry.waiting === 0 && !outcome.error) {
+          const at = now()
+          late = { key, agy, reply, printOnly, at, until: keptUntil(reply, at) }
+        }
         onSettled(reply)
         return reply
       })
-      pending.set(agy, entry)
+      pending.set(reading, entry)
       read = entry
     }
     read.waiting++
@@ -903,6 +995,9 @@ export function createUsageReader(resolveAgy, options = {}) {
     clearTimeout(timer)
     read.waiting--
     if (reply) return structuredClone(reply)
+    // agy is slow again: what was read before, while it reads on
+    const before = keptFor()
+    if (before) return { ...structuredClone(before.reply), signIn: "kept" }
     return { windows: [], error: STILL_READING, signIn: "kept" }
   }
 }
