@@ -1132,8 +1132,9 @@ async function searchWebOutput(agyDir, sessionId) {
 
 // searchWebStep is the newest search_web step output of a session not in
 // skip and written since (ms), {step, text}: the one that searched for
-// query when one did (a session that goes on searches many times), or null.
-async function searchWebStep(agyDir, sessionId, { skip = null, query = "", since = 0 } = {}) {
+// query when one did, else the newest not belonging to otherQueries (when
+// fallback is true), or null.
+async function searchWebStep(agyDir, sessionId, { skip = null, query = "", since = 0, otherQueries = null, fallback = true } = {}) {
   const steps = path.join(agyDir, "brain", sessionId, ".system_generated", "steps")
   let names = []
   try { names = await fs.promises.readdir(steps) } catch { return null }
@@ -1146,16 +1147,21 @@ async function searchWebStep(agyDir, sessionId, { skip = null, query = "", since
     }
     let text = ""
     try { text = await fs.promises.readFile(file, "utf8") } catch { continue }
-    if (!/^The search for .* returned /m.test(text) || !text.includes("\nSources:\n")) continue
-    if (!query || searchedFor(text) === query) return { step: name, text }
-    newest ??= { step: name, text }
+    if (!/^The search for [\s\S]*? returned /m.test(text) || !text.includes("\nSources:\n")) continue
+    const foundQuery = searchedFor(text).trim()
+    if (!query || foundQuery === query) return { step: name, text }
+    if (fallback && !otherQueries?.has(foundQuery)) newest ??= { step: name, text }
   }
   return newest
 }
 
 // searchedFor is the query a search_web step output says it searched for.
 function searchedFor(output) {
-  return /^The search for "(.*)" returned /m.exec(String(output ?? ""))?.[1] ?? ""
+  return (
+    /^The search for "(.*)" returned /m.exec(String(output ?? ""))?.[1] ??
+    /^The search for "([\s\S]*?)" returned the following summary:/m.exec(String(output ?? ""))?.[1] ??
+    ""
+  )
 }
 
 // The query of agy's search_web call, as its ACP tool call carries it.
@@ -3063,6 +3069,9 @@ class Proc {
     this.hasSentFirstTurn = false
     this.historyInvalid = false
     this.unsentPrompt = null
+    // late results of a turn that ended on the model's reply: the next
+    // prompt opens with them (plugins#1961)
+    this.lateUnsent = null
     this.turn = null
     this.expectedMessages = null
     // the histories of the conversations that opened as this one did and
@@ -3148,6 +3157,7 @@ class Proc {
     this.hasSentFirstTurn = false
     this.historyInvalid = false
     this.unsentPrompt = null
+    this.lateUnsent = null
     this.expectedMessages = null
     this.cancelledExpectedBase = null
     this.siblingHistories = []
@@ -3642,7 +3652,7 @@ class Proc {
     if (!call) {
       if (!isSearchWebCall(update)) return
       // a step written before the call began is an earlier search's
-      call = { query: "", done: false, at: Date.now() - 2000 }
+      call = { query: "", done: false, settled: false, at: Date.now() - 2000 }
       this.searchCalls.set(id, call)
     }
     call.query ||= searchQueryOf(update)
@@ -3653,7 +3663,8 @@ class Proc {
     const fill = turn.hold()
     const useId = "srvtoolu_" + randomUUID().replace(/-/g, "").slice(0, 24)
     const failed = update.status === "failed"
-    const read = failed ? Promise.resolve(null) : this.#searchStep(call.query, call.at)
+    if (failed) call.settled = true
+    const read = failed ? Promise.resolve(null) : this.#searchStep(call)
     read.catch(() => null).then((found) => {
       const query = call.query || searchedFor(found?.text)
       const pages = found ? pagesOfSearchWeb(found.text) : []
@@ -3672,21 +3683,40 @@ class Proc {
   }
 
   // The step output of the search_web call that just ended: agy writes it
-  // as the call ends, so it is looked for again for up to two seconds.
-  async #searchStep(query, since) {
+  // as the call ends, so it is looked for again for up to two seconds. An
+  // unmatched step output whose query belongs to another in-flight search is
+  // left for that search rather than taken as a fallback.
+  async #searchStep(call) {
+    const { query, at: since } = call
     const sessionId = this.sessionId
-    if (!this.agyDir || !sessionId) return null
+    if (!this.agyDir || !sessionId) {
+      call.settled = true
+      return null
+    }
     if (this.searchStepsRead.session !== sessionId) this.searchStepsRead = Object.assign(new Set(), { session: sessionId })
     const skip = this.searchStepsRead
-    for (let i = 0; i < 20; i++) {
-      const found = await searchWebStep(this.agyDir, sessionId, { skip, query, since })
-      if (found) {
-        skip.add(found.step)
-        return found
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100))
+    const poll = (i) => {
+      const others = [...this.searchCalls.values()].filter((c) => c !== call && !c.settled)
+      const otherQueries = new Set(others.map((c) => c.query).filter((q) => q && q !== query))
+      const fallback = i === 19 || !others.some((c) => !c.query)
+      return searchWebStep(this.agyDir, sessionId, { skip, query, since, otherQueries, fallback })
     }
-    return null
+    try {
+      for (let i = 0; i < 20; i++) {
+        let found = await poll(i)
+        while (found && skip.has(found.step)) {
+          found = await poll(i)
+        }
+        if (found) {
+          skip.add(found.step)
+          return found
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      return null
+    } finally {
+      call.settled = true
+    }
   }
 
   estimatePromptTokens(body) {
@@ -3871,8 +3901,9 @@ class Proc {
       turn.stepCursor = turn.stepsFile ? modelUsageCursor(turn.stepsFile) : null
       if (turn.stepsFile && turn.stepCursor === null && !this.stepUsageMeasured) this.stepUsageTrusted = false
       // Content a cancelled turn never delivered still belongs to the session.
-      let promptParts = mergePromptParts(this.unsentPrompt, toPromptParts(content))
-      this.unsentPrompt = null
+      // So do the late results of a turn that ended on its reply (plugins#1961).
+      let promptParts = mergePromptParts(mergePromptParts(this.lateUnsent, this.unsentPrompt), toPromptParts(content))
+      this.unsentPrompt = this.lateUnsent = null
       let usage = null
       let lateCalls = null
       for (;;) {
@@ -3961,7 +3992,20 @@ class Proc {
         }
         turn.arm()
         await turn.waitLate()
+        if (turn.done) return
         for (const call of late) call.lateDelivered = true
+        if (turn.saidSinceCall && !turn.cancelRequested) {
+          // The model has already answered since its last client call, and
+          // the client has that text. A follow-up prompt here would add a
+          // second reply to the same message (plugins#1961: 10 of 267 late
+          // results in 10 days, two the same reply twice). The turn ends on
+          // the reply, and the results open the next prompt in this session.
+          this.lateUnsent = mergePromptParts(this.lateUnsent, renderLateResultParts(late, this.supportsImages, true))
+          logBridgeEvent(this, turn, "late_results", "after_reply", {}, { late_calls: late.length })
+          await logWatch.close()
+          turn.complete({ ...(result ?? {}), usage })
+          return
+        }
         promptParts = renderLateResultParts(late, this.supportsImages)
         lateCalls = late
       }
@@ -4642,8 +4686,11 @@ class Proc {
 
   canPark() {
     if (this.sideQuestion || this.stateless) return false
+    // a session resumed from its parked entry would not have the late
+    // results this one holds for its next prompt; a new one replays them
+    // from the client's history
     return !!this.sessionId && this.hasSentFirstTurn && !this.historyInvalid && !this.turn &&
-      !this.dead && Array.isArray(this.expectedMessages)
+      !this.dead && Array.isArray(this.expectedMessages) && !this.lateUnsent
   }
 
   stop() {
@@ -4845,16 +4892,18 @@ function textOnlyResult(result) {
   return { ...result, content }
 }
 
-function renderLateResults(calls) {
-  const parts = ["Client tool calls that were still running have finished. Their real results:"]
+function renderLateResults(calls, afterReply = false) {
+  const parts = [afterReply
+    ? "Client tool calls that were still running when you last replied have finished since. Their real results:"
+    : "Client tool calls that were still running have finished. Their real results:"]
   for (const call of calls) {
     parts.push(`[tool result for ${call.name} call_id=${call.id}${call.result?.isError ? " (error)" : ""}]\n${resultText(call.result)}\n[end of tool result]`)
   }
   return parts.join("\n\n")
 }
 
-function renderLateResultParts(calls, includeImages = false) {
-  const out = [{ type: "text", text: renderLateResults(calls) }]
+function renderLateResultParts(calls, includeImages = false, afterReply = false) {
+  const out = [{ type: "text", text: renderLateResults(calls, afterReply) }]
   if (includeImages) {
     for (const call of calls) {
       for (const part of call.result?.content || []) {
