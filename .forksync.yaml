@@ -22,7 +22,13 @@ verify:
   commands:
     - name: bun-test
       run: |
-        BUN_BIN="$(command -v bun || ls -d "$HOME"/.cache/magpie/bun/*/magpie-bun 2>/dev/null | sort -V | tail -1)"
+        BUN_BIN="$(command -v bun || true)"
+        for runtime_dir in "${XDG_CONFIG_HOME:-$HOME/.config}/magpie/runtimes/bun" "${XDG_CACHE_HOME:-$HOME/.cache}/magpie/bun"; do
+          test -x "$BUN_BIN" && break
+          BUN_BIN="$(for bin in "$runtime_dir"/*/magpie-bun; do
+            test -f "$bin" && test -x "$bin" && printf '%s\n' "$bin"
+          done | sort -V | tail -1)"
+        done
         test -x "$BUN_BIN" || { echo "bun or magpie-bun not found" >&2; exit 1; }
         AGY_BRIDGE_STORED_SIGNIN=skip "$BUN_BIN" test
 
