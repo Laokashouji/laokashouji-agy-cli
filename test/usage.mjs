@@ -6,7 +6,7 @@ import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { test } from "node:test"
-import { agyRefusal, createUsageReader, DUE_FOR_RENEWAL, retryIn, fetchUsage, GATEWAY_NO_FOLDER, parseStatusLineQuota, parseUsageReport, STILL_READING, verifyAskedAtSignIn, verifyLinkIn, verifyRefused } from "../usage.mjs"
+import { agyRefusal, createUsageReader, DUE_FOR_RENEWAL, retryIn, usageRenewEnabled, fetchUsage, GATEWAY_NO_FOLDER, parseStatusLineQuota, parseUsageReport, STILL_READING, verifyAskedAtSignIn, verifyLinkIn, verifyRefused } from "../usage.mjs"
 import { catalogRows, familiesInGroup, modelsInGroup, storeCatalogRows } from "../model-ids.mjs"
 import { inAccount } from "../account.mjs"
 import { forgetStoredSignIn } from "../signin.mjs"
@@ -380,8 +380,11 @@ const record = {
   agentDefinition: fs.existsSync(path.join(process.cwd(), ".agents/agents")),
   mode: fs.statSync(process.cwd()).mode & 0o777,
   guard: guardRun.status,
+  // TEST_BUSY: a file another fake agy holds while it reads
+  ...(process.env.TEST_BUSY && !version ? { busy: fs.existsSync(process.env.TEST_BUSY) } : {}),
 }
 fs.appendFileSync(process.env.TEST_LOG, JSON.stringify(record) + "\n")
+if (process.env.TEST_BUSY && !version) fs.writeFileSync(process.env.TEST_BUSY, String(process.pid))
 const mode = process.env.TEST_MODE
 // plugins#1602: print mode refuses at the eligibility check (agy 1.5.18's
 // bytes); agy acp's session/new names TEST_TIER; the TUI, in a terminal,
@@ -459,6 +462,7 @@ else if (version) {
   console.log(process.env.TEST_REPORT)
 } else {
   if (mode === "delay") await new Promise(resolve => setTimeout(resolve, Number(process.env.TEST_REPORT_DELAY_MS) || 150))
+  if (process.env.TEST_BUSY && !version) fs.rmSync(process.env.TEST_BUSY, { force: true })
   console.log(process.env.TEST_REPORT)
 }
 `)
@@ -616,6 +620,21 @@ test("with the app's gateway on, /usage reads a folder without it (--gemini_dir)
   await read()
   const again = await f.logs()
   assert.deepEqual(again.at(-1).args.slice(0, 3), ["--gemini_dir", folder, "-p"])
+})
+
+// /usage opens a session, and a new agy's first session resumes what the
+// folder's summaries file lists as running (index.mjs quietSummaries)
+test("the folder's summaries are quieted before /usage starts its agy", async t => {
+  const f = await fixture(t)
+  const quieted = []
+  const quietSummaries = async (dir) => {
+    const ran = await f.logs().catch(() => [])
+    quieted.push([dir, ran.filter(log => log.args.includes("/usage")).length])
+  }
+  await fetchUsage(f.executable, { ...f.options, quietSummaries, geminiDir: async () => ({ gateway: false, dir: null, quiet: "/accounts/b/.gemini" }) })
+  await fetchUsage(f.executable, { ...f.options, quietSummaries, geminiDir: async () => ({ gateway: true, dir: "/own", quiet: "/own" }) })
+  // each before its own /usage run
+  assert.deepEqual(quieted, [["/accounts/b/.gemini", 0], ["/own", 1]])
 })
 
 test("with the app's gateway off, /usage runs on agy's own folder as before", async t => {
@@ -823,6 +842,25 @@ test("only concurrent refreshes share work, and callers cannot mutate each other
   // its binary (plugins#1544)
   assert.deepEqual((await f.logs()).map((call) => call.args[0]), ["--version", "-p", "-p"])
   await f.assertClean()
+})
+
+// tmr11235 on X (agy-cli 0.1.211): seven `agy usage` at once, one per
+// account, on a four-core server. Each account's reader is its own, so the
+// one-at-a-time rule is the module's.
+test("one usage read runs at a time, across every account's reader", async t => {
+  const busy = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "agy-usage-busy-")), "busy")
+  t.after(() => fs.rm(path.dirname(busy), { recursive: true, force: true }))
+  const accounts = await Promise.all([0, 1, 2].map(() => fixture(t, { TEST_MODE: "delay", TEST_REPORT_DELAY_MS: "400", TEST_BUSY: busy })))
+  const readers = accounts.map(f => createUsageReader(() => f.executable, f.options))
+  // a refresh asks each account, and one twice: that one is shared
+  const results = await Promise.all([...readers.map(read => read()), readers[0]()])
+  for (const result of results) assert.equal(result.windows[0].used, 25)
+  const reads = []
+  for (const f of accounts) reads.push(...(await f.logs()).filter(log => log.args[0] !== "--version"))
+  assert.equal(reads.length, 3)
+  // none started while another account's agy was reading
+  assert.deepEqual(reads.map(log => log.busy), [false, false, false])
+  for (const f of accounts) await f.assertClean()
 })
 
 test("reports sanitized failures and preserves the bridge sign-in; failures back off, then are retried", async t => {
@@ -1564,6 +1602,47 @@ test("a read the user asked for has agy renew an ended access token and read the
     await f.assertClean()
   }
   assert.deepEqual(fetched, [])
+})
+
+// plugins#1923 (shrekcg): an account only watched for its quota has
+// nothing that runs agy, so the guard above held magpie's own reads of it
+// for good. With the user's switch on (renew), magpie's own reads run
+// agy's own /usage as a read the user asked for does; anything but true
+// leaves the guard as it was.
+test("with the background-renewal switch on, magpie's own read has agy renew an ended access token and read the quota", async t => {
+  const fetched = noFetch(t)
+  for (const printOnly of [false, true]) {
+    const f = await fixture(t, { TEST_VERSION: "1.5.19" })
+    const stored = { state: "present", fp: "ended", canRenew: true, expiresAt: 1, expired: true }
+    const read = createUsageReader(() => f.executable, { ...f.options, now: () => 1_000_000, signIn: async () => stored })
+    for (const renew of [undefined, false, "true", 1]) {
+      const result = await read({ printOnly, renew })
+      assert.equal(result.error, DUE_FOR_RENEWAL, String(renew))
+    }
+    await assert.rejects(f.logs(), { code: "ENOENT" })
+    const own = await read({ printOnly, renew: true })
+    assert.equal(own.error, undefined, JSON.stringify(own))
+    assert.equal(own.windows.length, 1)
+    assert.notEqual(own.signIn, "expired")
+    const runs = (await f.logs()).filter(l => l.args[0] !== "--version").map(l => l.args)
+    assert.ok(runs.length > 0)
+    assert.ok(runs.every(a => a[0] === "-p" && a[1] === "/usage"), JSON.stringify(runs))
+    for (const pid of await f.pids([])) await waitForPidExit(pid)
+    await f.assertClean()
+  }
+  assert.deepEqual(fetched, [])
+})
+
+test("the background-renewal switch: AGY_BRIDGE_USAGE_RENEW over magpie's switch over the plugin's own options, else off", () => {
+  assert.equal(usageRenewEnabled({}), false)
+  assert.equal(usageRenewEnabled({}, { magpieOption: true }), true)
+  assert.equal(usageRenewEnabled({}, { magpieOption: false, pluginOptions: { renew_in_background: true } }), false)
+  assert.equal(usageRenewEnabled({}, { pluginOptions: { renew_in_background: true } }), true)
+  assert.equal(usageRenewEnabled({}, { pluginOptions: { renewInBackground: true } }), true)
+  assert.equal(usageRenewEnabled({}, { pluginOptions: { renew_in_background: "yes" } }), false)
+  for (const v of ["1", "true", " ON ", "yes"]) assert.equal(usageRenewEnabled({ AGY_BRIDGE_USAGE_RENEW: v }, { magpieOption: false }), true, v)
+  for (const v of ["0", "false", "off", "no"]) assert.equal(usageRenewEnabled({ AGY_BRIDGE_USAGE_RENEW: v }, { magpieOption: true }), false, v)
+  assert.equal(usageRenewEnabled({ AGY_BRIDGE_USAGE_RENEW: "maybe" }, { magpieOption: true }), true)
 })
 
 // agy -p /usage makes about twelve Code Assist calls in six rounds before

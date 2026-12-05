@@ -336,6 +336,70 @@ test("an account of agy's own that agy held once reads its own usage, and sends 
   }
 })
 
+// plugins#1923 (shrekcg): an account only watched for its quota has
+// nothing that runs agy, so once its access token ended every read magpie
+// made by itself said DUE_FOR_RENEWAL, and the panel kept a stale reading
+// until the user refreshed by hand. The plugin's switch (off by default:
+// #1234) lets those reads run agy -p /usage, where agy renews the token
+// itself. Read at each call: a change in magpie holds from the next read.
+test("the background-renewal switch lets magpie's own read have agy renew an ended sign-in; off, the read is held", async () => {
+  const signIn = (email, expiry) => ({
+    token: { access_token: "ya29." + email, refresh_token: "1//" + email, expiry },
+    auth_method: "consumer", id_token_email: email,
+  })
+  const keyring = "go-keyring-base64:" + Buffer.from(JSON.stringify(signIn("a@example.com", "2020-01-01T00:00:00Z"))).toString("base64") + "\n"
+  const asked = []
+  const said = []
+  let on = undefined
+  const options = {
+    platform: "darwin", storedSignIn: keyring, modelsBehavior: DYNAMIC_OK,
+    pluginInput: { magpie: { option: (provider, key) => { said.push(`${provider}/${key}`); return on } } },
+  }
+  options.onSpawn = usageThroughAgy(options, { asked })
+  const net = noFetch()
+  try {
+    await withKit(options, async (kit) => {
+      const switches = kit.plugin.auth.options.find((o) => o.key === "renew_in_background")
+      assert.ok(switches, "auth.options declares renew_in_background")
+      assert.equal(switches.default, false)
+      assert.ok(switches.confirm, "turning it on is confirmed")
+      assert.ok(switches.label.length <= 60 && switches.description.length <= 300 && switches.confirm.length <= 300)
+      for (const m of [switches.labels, switches.descriptions, switches.confirms]) {
+        assert.deepEqual(Object.keys(m).sort(), ["de", "ja", "zh", "zh-TW"])
+      }
+      for (const v of Object.values(switches.labels)) assert.ok(v.length <= 60)
+      for (const v of [...Object.values(switches.descriptions), ...Object.values(switches.confirms)]) assert.ok(v.length <= 300)
+      const a = { type: "oauth", key: "agy", metadata: { email: "a@example.com" } }
+      // off (magpie's default, and a magpie that says nothing): held
+      for (const value of [undefined, false]) {
+        on = value
+        for (const opts of [undefined, { printOnly: true }]) {
+          const due = await kit.plugin.auth.usage(async () => a, {}, opts)
+          assert.deepEqual(due.windows, [])
+          assert.equal(due.error, DUE_FOR_RENEWAL)
+          assert.notEqual(due.signIn, "expired")
+        }
+      }
+      assert.deepEqual(asked, [])
+      assert.ok(said.includes("agy-cli/renew_in_background"), JSON.stringify(said))
+      // turned on: magpie's own read (Switch automatically's printOnly
+      // one) runs agy's own /usage, which renews the token first
+      on = true
+      kit.clock.advance(60_000)
+      const read = await kit.plugin.auth.usage(async () => a, {}, { printOnly: true })
+      assert.equal(read.error, undefined, JSON.stringify(read))
+      assert.notEqual(read.signIn, "expired")
+      assert.equal(read.windows.find(w => !w.model)?.used, 10)
+      assert.deepEqual(asked, ["a@example.com"])
+      assert.ok(kit.execFiles.every(c => c.file !== "/usr/bin/security" || c.args[0] === "find-generic-password"))
+      assert.deepEqual(net.fetched, [], "usage asked Google itself")
+      await settle(kit)
+    })
+  } finally {
+    net.restore()
+  }
+})
+
 // mayne_wong on X: magpie's gateway run as a LaunchDaemon searches only
 // System.keychain, so agy's sign-in in the login keychain reads as none
 // there (44) while the window reads it. An account of agy's own the window
@@ -880,6 +944,61 @@ test("#1064 慢 agy：第一次 models() 给静态目录，后台列完只列 Ge
     assert.equal(kit.modelsSpawns.length, 2)
     assert.equal(kit.acpSpawns.length, 1)
   })
+})
+
+// mayne_wong on X: an account moved from the Antigravity plugin kept
+// showing Google AI Pro after it became Ultra. agy acp named g1-ultra-tier,
+// but the usage reading named no plan, and magpie keeps the last plan it
+// was told. The reading now names the plan of the tier agy acp last named,
+// after a restart too (the saved catalog), and none for a tier it doesn't
+// know.
+test("the usage reading names the plan of the tier agy acp named for the account, after a restart too", { timeout: 30_000 }, async () => {
+  const keyring = email => "go-keyring-base64:" + Buffer.from(JSON.stringify({
+    token: { access_token: "ya29." + email, refresh_token: "1//r", expiry: "0001-01-01T00:00:00Z" },
+    auth_method: "consumer", id_token_email: email,
+  })).toString("base64") + "\n"
+  const net = noFetch()
+  try {
+    for (const [tier, plan] of [["g1-ultra-tier", "Google AI Ultra"], ["g1-pro-tier", "Google AI Pro"], ["g1-someday-tier", undefined]]) {
+      const shared = fs.mkdtempSync(path.join(os.tmpdir(), "agy-plan-"))
+      try {
+        const agy = path.join(shared, process.platform === "win32" ? "agy.exe" : "agy")
+        fs.writeFileSync(agy, "#!/bin/sh\nexit 99\n", { mode: 0o755 })
+        const env = { XDG_STATE_HOME: path.join(shared, "state") }
+        const a = { type: "oauth", key: "agy", metadata: { email: "a@example.com" } }
+        const options = { ...SLOW_AGY, platform: "darwin", agyPath: agy, env, storedSignIn: keyring("a@example.com"), sessionTier: { id: tier, name: plan ?? "Someday" } }
+        options.onSpawn = usageThroughAgy(options, { asked: [] })
+        await withKit(options, async (kit) => {
+          const before = await kit.plugin.auth.usage(async () => a, {})
+          assert.equal(before.error, undefined, JSON.stringify(before))
+          assert.equal(before.plan, undefined, `${tier}: a plan before agy acp named a tier`)
+          assertFallbackPresent(await kit.models())
+          await warmed(kit)
+          kit.clock.advance(60_000)
+          await kit.refresh()
+          await warmed(kit)
+          assert.ok(kit.acpSpawns.length >= 1, "agy acp never opened a session")
+          const after = await kit.plugin.auth.usage(async () => a, {})
+          assert.equal(after.error, undefined, JSON.stringify(after))
+          assert.equal(after.plan, plan, `${tier}: ${JSON.stringify(after)}`)
+          await warmed(kit)
+        })
+        const restarted = { ...SLOW_AGY, platform: "darwin", agyPath: agy, env, storedSignIn: keyring("a@example.com") }
+        restarted.onSpawn = usageThroughAgy(restarted, { asked: [] })
+        await withKit(restarted, async (kit) => {
+          const u = await kit.plugin.auth.usage(async () => a, {})
+          assert.equal(u.error, undefined, JSON.stringify(u))
+          assert.equal(u.plan, plan, `${tier} after a restart: ${JSON.stringify(u)}`)
+          assert.equal(kit.acpSpawns.length, 0, "agy acp started for the plan")
+          await warmed(kit)
+        })
+      } finally {
+        fs.rmSync(shared, { recursive: true, force: true })
+      }
+    }
+  } finally {
+    net.restore()
+  }
 })
 
 // #1086（yinbing-666）：重启后就列出上次的完整目录，而不是只有 Gemini；
@@ -2065,13 +2184,15 @@ test("config names the provider, keeping the user's own name", async () => {
     const own = { provider: { "agy-cli": { name: "My agy", npm: "x", options: { x: 1 } } } }
     await kit.plugin.config(own)
     assert.deepEqual(own.provider["agy-cli"], { name: "My agy", npm: "x", options: { x: 1 } })
-    const toggle = kit.plugin.auth.options?.find((o) => o.key === "hosted_search")
-    assert.ok(toggle, "auth.options declares hosted_search switch")
-    assert.equal(toggle.default, false)
-    assert.ok(toggle.label.length <= 60)
-    assert.ok(toggle.description.length <= 300)
-    for (const v of Object.values(toggle.labels || {})) assert.ok(v.length <= 60)
-    for (const v of Object.values(toggle.descriptions || {})) assert.ok(v.length <= 300)
+    for (const key of ["native_web_fetch"]) {
+      const toggle = kit.plugin.auth.options?.find((o) => o.key === key)
+      assert.ok(toggle, `auth.options declares ${key} switch`)
+      assert.equal(toggle.default, false)
+      assert.ok(toggle.label.length <= 60)
+      assert.ok(toggle.description.length <= 300)
+      for (const v of Object.values(toggle.labels || {})) assert.ok(v.length <= 60)
+      for (const v of Object.values(toggle.descriptions || {})) assert.ok(v.length <= 300)
+    }
   })
 })
 

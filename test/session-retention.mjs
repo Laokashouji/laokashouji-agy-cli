@@ -202,6 +202,34 @@ test("parked and pool priority: one-shot ephemeral bursts never evict stateful c
   })
 })
 
+test("one-shot requests preserve a quiet stateful session across idle reuse and the quiet pool limit", async () => {
+  await withKit({
+    sessionClose: true, sessionResume: true,
+    env: { AGY_BRIDGE_MAX_IDLE: "1", AGY_BRIDGE_EPHEMERAL_IDLE_MS: "180000" },
+  }, async (kit) => {
+    kit.defaultPrompt = async (agent) => {
+      await agent.text("ok")
+      return { stopReason: "end_turn", usage: USAGE }
+    }
+    const main = baseBody()
+    const first = await readSse(await kit.request(main))
+    const lastPrompt = () => kit.acpLog.filter((row) => row.method === "session/prompt").at(-1)
+    const mainPrompt = lastPrompt()
+    for (const content of ["one-shot A", "one-shot B"]) {
+      kit.clock.advance(60_000)
+      const reply = await readSse(await kit.request(baseBody({ tools: [], messages: [{ role: "user", content }] })))
+      assert.equal(reply.stopReason, "end_turn")
+      assert.notEqual(lastPrompt().spawn, mainPrompt.spawn, "the one-shot must not take the quiet main process")
+    }
+    const next = await readSse(await kit.request({
+      ...main, messages: [...main.messages, { role: "assistant", content: first.content }, { role: "user", content: "go on" }],
+    }))
+    assert.equal(next.stopReason, "end_turn")
+    assert.equal(lastPrompt().spawn, mainPrompt.spawn)
+    assert.equal(lastPrompt().params.sessionId, mainPrompt.params.sessionId)
+  })
+})
+
 test("a nonstreaming opening that gains history keeps its parked slot through one-shot requests", async () => {
   await withKit({ sessionResume: true, env: { AGY_BRIDGE_MAX_PARKED: "1" } }, async (kit) => {
     kit.defaultPrompt = async (agent) => {
@@ -365,7 +393,7 @@ test("only the original tool batch can reclaim a parked step after a directory c
 
 test("499 abort mid-generation after tool_result keeps live session (separate and merged user messages)", async () => {
   for (const merged of [false, true]) {
-    await withKit({}, async (kit, stderr) => {
+    await withKit({ sessionClose: true, env: { AGY_BRIDGE_MAX_IDLE: "0" } }, async (kit, stderr) => {
       kit.prompts.push(async (agent) => {
         agent.update({ sessionUpdate: "tool_call", toolCallId: "r1", status: "in_progress" })
         await agent.tool("Read", { path: "/file.ts" })
@@ -399,6 +427,7 @@ test("499 abort mid-generation after tool_result keeps live session (separate an
       ac.abort(new Error("client disconnected"))
       try { await reader.cancel() } catch {}
       await sleep(30)
+      if (merged) kit.clock.advance(60_000)
 
       // Next request: Claude Code drops the aborted assistant reply and sends
       // tool_result + "[Request interrupted by user]" + follow-up instruction.
@@ -564,3 +593,20 @@ test("499 abort continuation is rejected when follow-up re-introduces an assista
 })
 
 
+
+test("a fresh conversation reuses the quiet process kept by the idle limit", async () => {
+  await withKit({ sessionClose: true, env: { AGY_BRIDGE_MAX_IDLE: "1" } }, async (kit) => {
+    kit.defaultPrompt = async (agent) => {
+      await agent.text("ok")
+      return { stopReason: "end_turn" }
+    }
+    const send = (content) => kit.request(baseBody({ messages: [{ role: "user", content }] })).then(readSse)
+    await send("oldest")
+    kit.clock.advance(10_000)
+    await send("next")
+    kit.clock.advance(70_000)
+    await send("fresh")
+    const opened = kit.acpLog.filter((row) => row.method === "session/new")
+    assert.deepEqual(opened.map((row) => row.spawn), [0, 1, 1])
+  })
+})

@@ -393,3 +393,28 @@ test("回退估算期间 agy 内部压缩导致 end_turn 窗口骤降时，conte
       `Turn 3 工具步估算窗口 ${turn3ToolWindow} 仍卡死在压缩前的 500k 锚点`)
   })
 })
+
+test("a reused process reads the new session's database after the previous one had no measured usage", { skip: !openSqlite }, async () => {
+  await withKit({ sessionClose: true }, async (kit) => {
+    kit.prompts.push(async (agent) => {
+      await agent.text("done")
+      return { stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 1 } }
+    })
+    await runTurn(kit, baseBody())
+    const [proc] = [...kit.module.__agyTestAllProcs]
+    assert.equal(proc.stepUsageTrusted, false)
+
+    const convDir = path.join(kit.home, ".gemini", "antigravity-cli", "conversations")
+    fs.mkdirSync(convDir, { recursive: true })
+    kit.prompts.push(async (agent) => {
+      writeGen(convDir, agent.sessionId, 0, { input: 2300, read: 15300, output: 50 })
+      await agent.tool("Read", { path: "/new.ts" })
+      await agent.text("done")
+      return { stopReason: "end_turn" }
+    })
+    kit.clock.advance(60_000)
+    const { responses } = await runTurn(kit, baseBody({ messages: [{ role: "user", content: "new conversation" }] }))
+    assert.equal(kit.acpSpawns.length, 1)
+    assert.equal(responses[0].usage.cache_read_input_tokens, 15300)
+  })
+})

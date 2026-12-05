@@ -174,3 +174,25 @@ test("a compacted conversation continues under the requesting account", async ()
     await kit.dispose()
   }
 })
+
+test("a quiet session waiting for its compacted opening survives idle reuse and trimming", async () => {
+  const kit = await createBridgeKit({ sessionClose: true, sessionResume: true, env: { AGY_BRIDGE_MAX_IDLE: "1" } })
+  try {
+    kit.defaultPrompt = async (agent) => {
+      await agent.text(SUMMARY)
+      return { stopReason: "end_turn" }
+    }
+    const send = (content) => kit.request(baseBody({ messages: [{ role: "user", content }] })).then(readSse)
+    const lastSession = () => kit.acpLog.findLast((row) => row.method === "session/prompt").params.sessionId
+    await send(COMPACT)
+    const summarizer = lastSession()
+    kit.clock.advance(60_000)
+    await send("another conversation")
+    assert.notEqual(lastSession(), summarizer)
+    kit.clock.advance(60_000)
+    await send(compactedOpening(SUMMARY))
+    assert.equal(lastSession(), summarizer)
+  } finally {
+    await kit.dispose()
+  }
+})

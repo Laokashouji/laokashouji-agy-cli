@@ -8,7 +8,7 @@ import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { ACCOUNT_DISABLED_REFUSED, agyRefusal, createUsageReader, isEligibilityRefusal, verifyAskedAtSignIn, verifyLinkIn, verifyRefused } from "./usage.mjs"
+import { ACCOUNT_DISABLED_REFUSED, agyRefusal, createUsageReader, isEligibilityRefusal, USAGE_RENEW_OPTION, usageRenewEnabled, verifyAskedAtSignIn, verifyLinkIn, verifyRefused } from "./usage.mjs"
 import { catalogRows, isOrchestrator, storeCatalogRows } from "./model-ids.mjs"
 import { backgroundBlocked, cannotSignIn, forgetStoredSignIn, heldByAnother, homeForOwn, isKeptId, keepOwn, keptFor, keptOthers, notHeldError, ownerUnknown, signedInEmail, storedEmail, storedSignIn, storedSignInNow, unknownOwnerError, whoOf } from "./signin.mjs"
 import { sanitizePatternFields } from "./re2-pattern.mjs"
@@ -31,12 +31,14 @@ import { spilledOutput } from "./spilled.mjs"
 import { appGatewayOn as gatewayIn, gatewayFreeDir } from "./gateway-free.mjs"
 import { agyTooOld, oldAgyError } from "./agy-version.mjs"
 import {
-  HOSTED_SEARCH_OPTION,
+  NATIVE_WEB_FETCH_OPTION,
   buildHostedTool,
   executeHostedTool,
-  hostedSearchEnabled,
-  hostedSearchForcedOff,
+  fetchSlots,
+  isHostedWebFetchTool,
   isHostedWebSearchTool,
+  nativeFetchLimits,
+  nativeWebFetchEnabled,
 } from "./hosted-search.mjs"
 
 export { agyTooOld, MIN_AGY_VERSION } from "./agy-version.mjs"
@@ -62,6 +64,22 @@ const EPHEMERAL_IDLE_MS = positiveTimeout(process.env.AGY_BRIDGE_EPHEMERAL_IDLE_
 // Read at call time so a host (or a test) can size the pool without a reload.
 function maxProcs() {
   return positiveTimeout(process.env.AGY_BRIDGE_MAX_PROCS, 16)
+}
+// An agy is kept per conversation, and a conversation goes quiet once it has
+// its answer. One quiet this long (an agent's title or side request, a chat
+// the user left) is the first to serve a new conversation of the same launch
+// (reuseIdle) instead of another agy being started, and no more than
+// maxIdle() of them are kept (evictIdle). tmr11235 on X (12-04): four
+// requests at a time to Gemini through agy-cli, and seven agy processes of
+// ~750MB each on a 4-core server. Every new conversation started an agy
+// whose backend boots on its first session (~1s of CPU here), and kept it
+// ten minutes: 3 rounds of 4 conversations left 13 agy running.
+function reuseIdleMs() {
+  return positiveTimeout(process.env.AGY_BRIDGE_REUSE_IDLE_MS, 60_000)
+}
+function maxIdle() {
+  const value = Number(process.env.AGY_BRIDGE_MAX_IDLE)
+  return Number.isSafeInteger(value) && value >= 0 ? value : 2
 }
 // A tool turn whose client detached this long ago yields its process under pool pressure.
 function detachedEvictMs() {
@@ -486,25 +504,129 @@ export function fileSignIn(home = os.homedir()) {
 // side request, another conversation, a spare taken) sent the waiting
 // conversation's context again under its own system instruction: nothing
 // cached, billed to the account, and recorded in that conversation's own
-// store, where the bridge read it as the conversation's own next call
-// (9,802 uncached) and then stopped trusting the store for estimates
-// (liuyuexue2020 on X: 14.7% cached). A folder where the file goes leaves
-// agy nothing to read or write there, so a new agy finds nothing to
-// resume. agy still keeps every conversation (and conversation_summaries.db),
-// and session/resume works without the file. Only in folders no one
-// else's agy uses: on ~/.gemini the file lists the user's own
-// conversations.
-const summariesHeld = new Set()
+// store (liuyuexue2020 on X: 14.7% cached).
+//
+// The file is also agy's cache of every conversation's summary. Without
+// it a new agy opens every conversation's store to build them again, and
+// 0.1.207 to 0.1.213 put a folder where it goes, so every agy started did:
+// 4,162 conversations (6.35 GB) read in 367-414s at ~1550% CPU each time,
+// with agy writing the file again every second and failing on the folder
+// (tmr11235 on X: "cached 0"). `agy usage` and `agy -p /usage` start the
+// same backend, so each usage read did it too, for as long as it ran. agy
+// writes the file as it goes (agy 1.5.24: two starts stopped after 0.8s
+// each left 136 of 400 conversations for the third), so a rebuild cut
+// short by a usage read that ends is carried on by the next agy, not
+// started again. So the file stays, and before an agy's
+// first session (quietSummaries, by each place that starts one) the
+// entries that would be resumed are taken out of it:
+// any conversation not idle (status, not_fully_idle, background tasks,
+// running subagents). agy reads those few from their stores again, as
+// idle, and keeps the cache for the rest. A folder an older bridge put
+// there is taken away. Only in folders no one else's agy uses: on
+// ~/.gemini and in agy-own (gateway-free) the file lists the user's own
+// conversations, and their running ones are theirs to resume.
+//
+// SummariesState (agy 1.5.24's jetbox_summaries.proto): 1 summaries
+// map<string, CascadeTrajectorySummary>, 2 file_mod_times map<string,
+// int64>. CascadeTrajectorySummary: 5 status (CascadeRunStatus: 0
+// unspecified, 1 idle, 2 running, 3 canceling, 4 busy), 21 not_fully_idle,
+// 29 background_task_count, 30 has_running_subagents.
+export const SUMMARIES_FILE = path.join("antigravity-cli", "jetbox_summaries_proto.pb")
 
-export async function holdSummaries(geminiDir) {
-  if (!geminiDir || summariesHeld.has(geminiDir)) return
-  if (path.resolve(geminiDir) === path.join(os.homedir(), ".gemini")) return
-  const at = path.join(geminiDir, "antigravity-cli", "jetbox_summaries_proto.pb")
+function pbFields(buf) {
+  const fields = []
+  let at = 0
+  const varint = () => {
+    let value = 0
+    let scale = 1
+    for (let i = 0; i < 10; i++) {
+      if (at >= buf.length) throw new Error("truncated varint")
+      const byte = buf[at++]
+      value += (byte & 0x7f) * scale
+      if (byte < 0x80) return value
+      scale *= 128
+    }
+    throw new Error("varint too long")
+  }
+  while (at < buf.length) {
+    const from = at
+    const tag = varint()
+    const field = Math.floor(tag / 8)
+    const wire = tag & 7
+    let value = null
+    if (wire === 0) value = varint()
+    else if (wire === 1) at += 8
+    else if (wire === 2) {
+      const length = varint()
+      if (at + length > buf.length) throw new Error("truncated field")
+      value = buf.subarray(at, at + length)
+      at += length
+    } else if (wire === 5) at += 4
+    else throw new Error(`wire type ${wire}`)
+    if (field < 1 || at > buf.length) throw new Error("bad field")
+    fields.push({ field, wire, value, raw: buf.subarray(from, at) })
+  }
+  return fields
+}
+
+// the summaries file without the conversations a new agy would resume, or
+// null when it has none (or isn't one agy wrote: left as it is)
+export function quietSummariesState(buf) {
+  let top
+  try { top = pbFields(buf) } catch { return null }
+  const dropped = new Set()
+  for (const entry of top) {
+    if (entry.field !== 1 || entry.wire !== 2) continue
+    try {
+      const parts = pbFields(entry.value)
+      const key = parts.find((p) => p.field === 1 && p.wire === 2)?.value
+      const summary = parts.find((p) => p.field === 2 && p.wire === 2)?.value
+      if (!key || !summary) continue
+      const n = {}
+      for (const p of pbFields(summary)) if (p.wire === 0 && (p.field === 5 || p.field === 21 || p.field === 29 || p.field === 30)) n[p.field] = p.value
+      const status = n[5] ?? 0
+      if ((status !== 0 && status !== 1) || n[21] || n[29] || n[30]) dropped.add(Buffer.from(key).toString("utf8"))
+    } catch { return null }
+  }
+  if (!dropped.size) return null
+  const kept = top.filter((entry) => {
+    if (entry.wire !== 2 || (entry.field !== 1 && entry.field !== 2)) return true
+    const key = pbFields(entry.value).find((p) => p.field === 1 && p.wire === 2)?.value
+    return !key || !dropped.has(Buffer.from(key).toString("utf8"))
+  })
+  return { state: Buffer.concat(kept.map((entry) => entry.raw)), dropped: [...dropped] }
+}
+
+const ownGemini = (geminiDir) => path.resolve(geminiDir) === path.join(os.homedir(), ".gemini")
+
+// 0.1.207-0.1.213's folder: agy makes the file again after one read of
+// every conversation. An lstat, so cheap enough for every request.
+async function unblockSummaries(geminiDir) {
+  if (!geminiDir || ownGemini(geminiDir)) return
+  const at = path.join(geminiDir, SUMMARIES_FILE)
+  try {
+    if ((await fs.promises.lstat(at)).isDirectory()) await fs.promises.rm(at, { recursive: true, force: true })
+  } catch {}
+}
+
+// a few MB for thousands of conversations: once per agy started, never
+// per request
+export async function quietSummaries(geminiDir) {
+  if (!geminiDir || ownGemini(geminiDir)) return
+  await unblockSummaries(geminiDir)
+  const at = path.join(geminiDir, SUMMARIES_FILE)
   try {
     const stat = await fs.promises.lstat(at).catch(() => null)
-    if (stat && !stat.isDirectory()) await fs.promises.rm(at, { force: true })
-    await fs.promises.mkdir(at, { recursive: true, mode: 0o700 })
-    summariesHeld.add(geminiDir)
+    if (!stat?.isFile()) return
+    const quiet = quietSummariesState(await fs.promises.readFile(at))
+    if (!quiet) return
+    const temp = `${at}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`
+    try {
+      await fs.promises.writeFile(temp, quiet.state, { mode: 0o600 })
+      await fs.promises.rename(temp, at)
+    } finally {
+      await fs.promises.rm(temp, { force: true }).catch(() => {})
+    }
   } catch {}
 }
 
@@ -513,8 +635,10 @@ export async function geminiDirArgs(agyPath, env = process.env) {
   // a file under that home's .gemini, which agy reads only as its own
   const home = currentHome()
   if (home) {
-    if (fs.existsSync(home)) await holdSummaries(path.join(home, ".gemini"))
-    return { args: [], dir: null }
+    if (!fs.existsSync(home)) return { args: [], dir: null }
+    const quiet = path.join(home, ".gemini")
+    await unblockSummaries(quiet)
+    return { args: [], dir: null, quiet }
   }
   let dir = bridgeGeminiDir(env)
   if (!dir || (!env.AGY_BRIDGE_GEMINI_DIR && fileSignIn())) {
@@ -531,8 +655,8 @@ export async function geminiDirArgs(agyPath, env = process.env) {
   } catch {
     return { args: [], dir: null }
   }
-  await holdSummaries(dir)
-  return { args: ["--gemini-dir", dir], dir }
+  await unblockSummaries(dir)
+  return { args: ["--gemini-dir", dir], dir, quiet: dir }
 }
 
 function execOnce(file, args, opts = {}) {
@@ -1000,6 +1124,7 @@ async function askOffer(agyPath) {
     // on the folder a turn runs on, so it offers what a turn is served
     // (appGatewayOn: on ~/.gemini it would offer the app's gateway's)
     const own = await geminiDirArgs(agyPath)
+    await quietSummaries(own.quiet)
     const args = ["acp", ...await noDefaultCustomizationsArgs(agyPath), ...await telemetryArgs(agyPath), ...own.args]
     workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "magpie-agy-models-"))
     child = spawnAgy(agyPath, args, { cwd: workspace, stdio: ["pipe", "pipe", "pipe"], windowsHide: true })
@@ -1242,6 +1367,7 @@ async function searchAsAccount(query, count, email, abort) {
   if (notSignedIn) throw new SearchStatusError(401, notSignedIn)
   if (heldByAnother(stored, email)) throw new SearchStatusError(401, notHeldError(email))
   const own = await geminiDirArgs(agy)
+  await quietSummaries(own.quiet)
   const agyDir = own.dir ? path.join(own.dir, "antigravity-cli")
     : path.join(currentHome() || os.homedir(), ".gemini", "antigravity-cli")
   let workspace = null
@@ -2296,7 +2422,9 @@ export function ideToolOf(toolCall) {
 // search: the client offered its hosted web search (web_search_20250305),
 // which the model answers with agy's own search_web, as agy itself
 // searches; its result reaches the client as the web_search blocks it asked
-// for (nativeSearchOf, tmr11235 on X).
+// for (nativeSearchOf, tmr11235 on X). There the hook also lets read_file
+// open one kind of file: a tool output of this session that agy cut short
+// and saved whole (tool-gate.mjs), which the model is told it may read.
 const IDE_TOOLS = `${IDE_TOOL_PREFIX}*`
 const MEDIA_TOOLS = ["read_file", "view_file"]
 const SEARCH_TOOLS = ["search_web"]
@@ -2309,7 +2437,8 @@ function bridgeAgentFiles(media, allowAgyTools, search = false) {
     const why = [...(media ? ["read_file opens the video, audio or PDF files the conversation names"] : []),
       ...(search ? ["search_web searches the web when the user's request needs it"] : [])]
     const off = ["run_command", ...(media ? [] : ["read_file"]), "write_file", "edit_file", ...(search ? [] : ["search_web"]), "invoke_subagent"]
-    lines.push(`Antigravity's own tools are turned off in this session but for ${own.join(" and ")}: ${why.join(", and ")}. Every call to another (${off.join(", ")} and the rest) fails: otherwise use only the tools named ${IDE_TOOLS}.`)
+    const saved = media ? "" : " When a tool's output is cut short and saved to this session's brain/<conversation-id>/.system_generated/steps/<step>/output.txt, read_file may open that file and no other."
+    lines.push(`Antigravity's own tools are turned off in this session but for ${own.join(" and ")}: ${why.join(", and ")}. Every call to another (${off.join(", ")} and the rest) fails: otherwise use only the tools named ${IDE_TOOLS}.${saved}`)
   } else {
     lines.push(media
       ? `Antigravity's own tools are turned off in this session but for read_file, which opens the video, audio or PDF files the conversation names, and every call to another (run_command, write_file, edit_file, search_web, invoke_subagent and the rest) fails: otherwise use only the tools named ${IDE_TOOLS}.`
@@ -3135,7 +3264,12 @@ class Proc {
     this.selection = opts.selection
     this.tools = opts.tools ?? []
     this.hostedTools = opts.hostedTools instanceof Map ? opts.hostedTools : new Map()
-    this.hostedSearchActive = Boolean(opts.hostedSearchActive)
+    // the conversation has a hosted tool (updateTools turns this on when a
+    // later turn brings one): its blocks may be in the history a client sends
+    // back, or dropped from it (sameHistoryUpToServerTools). Set anew here:
+    // an agy taken over for another conversation (reuse) starts without the
+    // last one's.
+    this.serverToolsSeen = this.hostedTools.size > 0
     this.toolsSignature = JSON.stringify(this.tools)
     this.instructions = opts.instructions || ""
     this.userId = opts.userId || ""
@@ -3184,6 +3318,7 @@ class Proc {
   // any lost session.
   async reuse(convKey, opts) {
     const previous = this.sessionId
+    const toolsBefore = this.toolsSignature
     this.#assign(convKey, opts)
     this.sessionId = null
     this.currentModel = null
@@ -3202,6 +3337,8 @@ class Proc {
     this.contextAnchor = null
     this.keptCompactionContext = null
     this.compactedContinuation = false
+    this.stepUsageTrusted = true
+    this.stepUsageMeasured = false
     this.stepUsageMissTurns = 0
     this.lastCacheRatio = undefined
     this.pendingFlattenedTurn = undefined
@@ -3214,7 +3351,11 @@ class Proc {
       // agy holds a closed session no longer; one it can't close stays
       this.conn.request("session/close", { sessionId: previous }, 10_000).catch(() => {})
     }
-    await this.#withStartTimeout(() => this.#openSession())
+    await this.#withStartTimeout(async () => {
+      // another conversation's tools (reuseIdle): agy lists them again
+      if (this.toolsSignature !== toolsBefore) await this.#announceTools()
+      await this.#openSession()
+    })
   }
 
   async #spawn() {
@@ -3254,6 +3395,10 @@ class Proc {
     // anyone not setting it.
     const allowAgyTools = /^(?:1|true|on|yes)$/i.test(process.env.AGY_BRIDGE_ALLOW_AGY_TOOLS || "")
     const own = await geminiDirArgs(this.agyPath)
+    // quietSummaries again before this agy's first session, when it reads
+    // the file: a spare can wait a long time for one
+    this.summariesDir = own.quiet ?? null
+    this.sessionsOpened = false
     const home = currentHome()
     const geminiDir = own.dir || path.join(home || os.homedir(), ".gemini")
     const hookEnv = await writeDefaultAgentFiles(this.workspace, { ...bridgeAgentFiles(this.media, allowAgyTools, this.search), geminiDir })
@@ -3294,6 +3439,8 @@ class Proc {
           PATH: bin + path.delimiter + inheritedPath,
           AGY_BRIDGE_CONTROL_PORT: String(port),
           AGY_BRIDGE_TOKEN: this.token,
+          // where the hook finds this session's saved tool outputs (tool-gate.mjs)
+          AGY_BRIDGE_AGY_DIR: this.agyDir,
           // view_file reads agy's temp folder unasked: the workspace, not
           // the one every other session's workspace is in
           ...this.media ? { TMPDIR: this.workspace, TMP: this.workspace, TEMP: this.workspace } : {},
@@ -3400,6 +3547,10 @@ class Proc {
     let session = null
     this.sessionPrompts = 0
     const opened = Date.now()
+    if (!this.sessionsOpened) {
+      this.sessionsOpened = true
+      await quietSummaries(this.summariesDir)
+    }
     if (this.resumeFrom && resumable) {
       try {
         session = await this.conn.request("session/resume", {
@@ -3571,9 +3722,11 @@ class Proc {
   }
 
   // Swap the client tool catalog in place; agy re-lists on tools/list_changed.
-  async updateTools(tools, hostedTools = null, hostedSearchActive = null) {
-    if (hostedTools instanceof Map) this.hostedTools = hostedTools
-    if (typeof hostedSearchActive === "boolean") this.hostedSearchActive = hostedSearchActive
+  async updateTools(tools, hostedTools = null) {
+    if (hostedTools instanceof Map) {
+      this.hostedTools = hostedTools
+      if (hostedTools.size > 0) this.serverToolsSeen = true
+    }
     const signature = JSON.stringify(tools)
     if (signature === this.toolsSignature) return
     this.tools = tools
@@ -3701,7 +3854,7 @@ class Proc {
     const useId = "srvtoolu_" + randomUUID().replace(/-/g, "").slice(0, 24)
     const failed = update.status === "failed"
     if (failed) call.settled = true
-    const read = failed ? Promise.resolve(null) : this.#searchStep(call)
+    const read = failed ? Promise.resolve(null) : this.#searchStep(turn, call)
     read.catch(() => null).then((found) => {
       const query = call.query || searchedFor(found?.text)
       const pages = found ? pagesOfSearchWeb(found.text) : []
@@ -3719,11 +3872,21 @@ class Proc {
     })
   }
 
+  // A turn's searches are forgotten when it starts, is cancelled or ends:
+  // one agy never finished (the client left mid-search) would stay unsettled,
+  // and the next turn's search for the same words would wait its two seconds
+  // out and then pass its own step output over as that one's.
+  #clearSearchCalls() {
+    for (const call of this.searchCalls.values()) call.settled = true
+    this.searchCalls.clear()
+  }
+
   // The step output of the search_web call that just ended: agy writes it
-  // as the call ends, so it is looked for again for up to two seconds. An
-  // unmatched step output whose query belongs to another in-flight search is
-  // left for that search rather than taken as a fallback.
-  async #searchStep(call) {
+  // as the call ends, so it is looked for again for up to two seconds, or
+  // until the turn is cancelled or over. An unmatched step output whose query
+  // belongs to another in-flight search is left for that search rather than
+  // taken as a fallback.
+  async #searchStep(turn, call) {
     const { query, at: since } = call
     const sessionId = this.sessionId
     if (!this.agyDir || !sessionId) {
@@ -3732,6 +3895,7 @@ class Proc {
     }
     if (this.searchStepsRead.session !== sessionId) this.searchStepsRead = Object.assign(new Set(), { session: sessionId })
     const skip = this.searchStepsRead
+    const stopped = () => !turn || turn.cancelRequested || turn.finalized || this.dead
     const poll = (i) => {
       const others = [...this.searchCalls.values()].filter((c) => c !== call && !c.settled)
       const otherQueries = new Set(others.map((c) => c.query).filter((q) => q && q !== query))
@@ -3740,10 +3904,15 @@ class Proc {
     }
     try {
       for (let i = 0; i < 20; i++) {
+        if (stopped()) return null
         let found = await poll(i)
         while (found && skip.has(found.step)) {
+          if (stopped()) return null
           found = await poll(i)
         }
+        // the turn ended while the folder was read: what was found may be
+        // the next turn's step, which is that turn's to take
+        if (stopped()) return null
         if (found) {
           skip.add(found.step)
           return found
@@ -3773,6 +3942,7 @@ class Proc {
     // step's results went in (recordToolResults): where a rebase may cut
     // the session (sessionPrefix)
     turn.rowMarks = [messages.map((message) => ({ ...message }))]
+    this.#clearSearchCalls()
     this.turn = turn
     this.expectedMessages = messages.map((message) => ({ ...message }))
     this.cancelledExpectedBase = null
@@ -4142,6 +4312,7 @@ class Proc {
     if (turn.cancelRequested || turn.done || turn.finalized) return false
     if (turn.hasPendingMcp() || this.dead) return false
     turn.cancelRequested = true
+    this.#clearSearchCalls()
     turn.abortServerTools()
     turn.detach()
     const beforePartial = this.expectedMessages ? this.expectedMessages.map((message) => ({ ...message })) : null
@@ -4422,12 +4593,14 @@ class Proc {
     socket.once("close", () => {
       if (!responded) {
         turn.activeServerTools.delete(active)
-        try { controller.abort(new Error("agy bridge: MCP socket closed during hosted search")) } catch {}
+        try { controller.abort(new Error("agy bridge: MCP socket closed during hosted fetch")) } catch {}
       }
     })
     const usedCount = turn.hostedToolUses.get(hosted.name) || 0
     const rejectedStreak = turn.hostedRejectedStreaks.get(hosted.name) || 0
-    const canReadSpilled = clientCanReadSpilledOutput(this.tools, this.hostedTools)
+    // a native search session reads a saved output itself, with agy's own
+    // read_file, which the hook lets open that file (tool-gate.mjs)
+    const canReadSpilled = Boolean(this.search) || clientCanReadSpilledOutput(this.tools, this.hostedTools)
     executeHostedTool(hosted, args, {
       usedCount,
       rejectedStreak,
@@ -4436,11 +4609,18 @@ class Proc {
       onReserve: (delta) => {
         if (delta > 0) turn.hostedToolUses.set(hosted.name, (turn.hostedToolUses.get(hosted.name) || 0) + delta)
       },
+      // a native session's web_fetch calls of one step run at once: each URL
+      // takes its use from the turn's count as it stands, and all of them
+      // share the turn's in-flight bound
+      usedNow: () => turn.hostedToolUses.get(hosted.name) || 0,
+      slots: hosted.limits ? (turn.fetchSlots ??= fetchSlots(hosted.limits.concurrency)) : undefined,
       signal: controller.signal,
       emit: (event) => {
         if (turn.done || turn.finalized || turn.cancelRequested || controller.signal.aborted) return
         turn.arm()
-        turn.push(event)
+        // a web_fetch the client never declared is the session's alone: its
+        // blocks would be ones the client has no tool for
+        if (hosted.declaredByClient !== false) turn.push(event)
       },
     }).then(({ usedDelta, allMaxUsesRejected, mcpResult }) => {
       if (allMaxUsesRejected) {
@@ -4449,14 +4629,14 @@ class Proc {
         turn.hostedRejectedStreaks.set(hosted.name, 0)
       }
       if (turn.done || turn.finalized || turn.cancelRequested || controller.signal.aborted) {
-        finish({ error: { code: -32603, message: "agy bridge: turn cancelled during hosted search" } })
+        finish({ error: { code: -32603, message: "agy bridge: turn cancelled during hosted fetch" } })
         return
       }
       turn.arm()
       finish({ result: mcpResult })
     }, (error) => {
       if (turn.done || turn.finalized || turn.cancelRequested || controller.signal.aborted) {
-        finish({ error: { code: -32603, message: "agy bridge: turn cancelled during hosted search" } })
+        finish({ error: { code: -32603, message: "agy bridge: turn cancelled during hosted fetch" } })
         return
       }
       turn.arm()
@@ -4676,6 +4856,7 @@ class Proc {
       }
     }
     if (this.turn === turn) {
+      this.#clearSearchCalls()
       this.turn = null
       if (this.sideQuestion && !this.stopping && !this.retiring) {
         this.retiring = true
@@ -5337,7 +5518,9 @@ function unparkSession(convKey, sessionId) {
   if (own(parked.get(convKey)) || readStateFile().some(own)) unpark(convKey)
 }
 
-function writeParked(proc, midTurn, rebase = null) {
+// keepFolder false: the session resumes in a folder of its own, as the agy
+// that held it goes on in its folder for another conversation (reuseIdle)
+function writeParked(proc, midTurn, rebase = null, keepFolder = true) {
   loadParked()
   parked.delete(proc.convKey)
   unparked.delete(proc.convKey)
@@ -5355,7 +5538,7 @@ function writeParked(proc, midTurn, rebase = null) {
     sessionScope: proc.sessionScope || "",
     defaultAgent: true,
     workDir: proc.workDir,
-    workspace: proc.workspace,
+    workspace: keepFolder ? proc.workspace : null,
     media: proc.media,
     ...(isEphemeralProc(proc) ? { ephemeral: true } : {}),
     ...proc.search ? { search: true } : {},
@@ -5687,11 +5870,21 @@ async function retire(key, proc) {
   await proc.stop().catch(() => {})
 }
 
+// 压缩摘要和取消前的历史只保存在活进程中，续聊仍需使用它。
+function awaitsLiveContinuation(proc) {
+  if (proc.cancelledExpectedBase) return true
+  const expected = proc.expectedMessages
+  if (expected?.at(-1)?.role !== "assistant") return false
+  return isCompactionTurn([expected.findLast((message) => message?.role === "user")])
+}
+
 async function evictIdle() {
   const now = Date.now()
   const cutoff = now - IDLE_MS
   const ephemeralCutoff = now - Math.min(IDLE_MS, EPHEMERAL_IDLE_MS)
+  const quietSince = now - reuseIdleMs()
   const victims = []
+  const quiet = []
   const stale = []
   for (const [key, proc] of pool) {
     if (proc.retiring) continue
@@ -5701,8 +5894,11 @@ async function evictIdle() {
       // A turn that can never make progress again must not hold a pool slot.
       const verdict = staleTurnVerdict(proc, proc.turn, now)
       if (verdict.stale) stale.push({ proc, turn: proc.turn, reason: verdict.reason })
-    }
+    } else if (proc.lastUsed <= quietSince && !awaitsLiveContinuation(proc)) quiet.push([key, proc])
   }
+  // 保留有状态会话优先，同类中保留最近用过的进程。
+  quiet.sort((a, b) => Number(isEphemeralProc(a[1])) - Number(isEphemeralProc(b[1])) || b[1].lastUsed - a[1].lastUsed)
+  victims.push(...quiet.slice(maxIdle()))
   for (const [key, proc] of victims) await retire(key, proc)
   evictIdleSpares(cutoff)
   for (const { proc, turn, reason } of stale) {
@@ -5908,7 +6104,7 @@ function matchesHistoryMessages(proc, expected, messages) {
   // Clients such as Kelivo store only the assistant's final text and omit
   // server_tool_use / web_search_tool_result / web_fetch_tool_result blocks
   // that this live session already produced; when the session supports hosted or native search.
-  if ((proc.hostedSearchActive || proc.search) && sameHistoryUpToServerTools(expected, messages)) return true
+  if ((proc.search || proc.serverToolsSeen) && sameHistoryUpToServerTools(expected, messages)) return true
   // A client that compacts its own context (billion-context in DeepSeek
   // Harness) folds earlier messages into a summary the live session never
   // saw. agy still holds those messages whole, so the session holds as long
@@ -5965,20 +6161,22 @@ async function acquireProc(agyPath, convKey, opts, isFreshConversation, forceNew
   // locks. A process is re-keyed only when its current key is already held.
   let extra = null
   // A media process keeps the clips from its conversation in its workspace.
-  const launch = !forceNew && !opts.unmatchedToolResults && isFreshConversation && freshToolless(opts) && !opts.media
+  const idleLaunch = !forceNew && !opts.unmatchedToolResults && isFreshConversation && !opts.media
     ? await launchKey(agyPath, opts.workDir, opts.media, opts.search).catch(() => null) : null
+  const launch = freshToolless(opts) ? idleLaunch : null
   for (let attempt = 0; ; attempt++) {
     const keys = extra && extra !== convKey ? [convKey, extra] : [convKey]
     const outcome = await withAcquireLocks(keys, async () => {
       const locked = new Set(keys)
+      if (attempt === 0) await evictIdle()
       if (!forceNew && !opts.unmatchedToolResults && !pool.get(convKey)) {
-        const candidate = (isFreshConversation ? findLiveContinuedProc(opts) : findRemaskedProc(convKey, opts)) ||
-          findCompactedProc(convKey, opts) ||
-          findStatelessDonor(opts, launch)
+        const candidate = (isFreshConversation ? findLiveContinuedProc(opts) : findRemaskedProc(convKey, opts)) ??
+          findCompactedProc(convKey, opts) ??
+          findStatelessDonor(opts, launch) ?? (isFreshConversation ? findIdleDonor(opts, idleLaunch) : null)
         const needed = candidate?.convKey
         if (needed && !locked.has(needed) && attempt < 2) return { retry: needed }
       }
-      const value = await acquireProcLocked(agyPath, convKey, opts, isFreshConversation, forceNew, locked, launch)
+      const value = await acquireProcLocked(agyPath, convKey, opts, isFreshConversation, forceNew, locked, launch, idleLaunch)
       return { value: begin ? { ...value, turn: await begin(value.proc, value.history, value.answeredIds) } : value }
     })
     if (outcome.retry) {
@@ -5990,8 +6188,7 @@ async function acquireProc(agyPath, convKey, opts, isFreshConversation, forceNew
 }
 
 // Caller holds the conversation lock; recovery must not acquire it recursively.
-async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, forceNew = false, lockedKeys = new Set([convKey]), launch = null) {
-  await evictIdle()
+async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, forceNew = false, lockedKeys = new Set([convKey]), launch = null, idleLaunch = null) {
   // the shim and the control server, made again if either went (#1766);
   // an agy that can't reach them any more is not taken below (bridgeEpoch)
   await checkBridge().catch(() => {})
@@ -6111,7 +6308,7 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
         existing.openingText = openingTextOf(first) || existing.openingText
         existing.openingImages = openingImagesOf(first)
       }
-      await existing.updateTools(opts.tools, opts.hostedTools, opts.hostedSearchActive)
+      await existing.updateTools(opts.tools, opts.hostedTools)
       // agy never listed the tools this request declares (an agy started
       // with none whose MCP server never connected): a new one may.
       if (existing.toolsListed()) {
@@ -6168,6 +6365,15 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
   if (!forceNewFresh && isFreshConversation && launch && statelessRequest(opts)) {
     const donor = findStatelessDonor(opts, launch)
     if (donor && lockedKeys.has(donor.convKey) && key === convKey) return await reuseStateless(donor, key, opts, "stateless_reuse")
+  }
+  // a new conversation takes the agy of one gone quiet, before a spare: its
+  // backend is up, so the session opens in milliseconds
+  if (!forceNewFresh && isFreshConversation && idleLaunch && key === convKey) {
+    const donor = findIdleDonor(opts, idleLaunch)
+    if (donor && lockedKeys.has(donor.convKey)) {
+      const reused = await reuseIdle(donor, key, opts, why)
+      if (reused) return reused
+    }
   }
   // a tool result whose live call is gone (a restarted host) may still go
   // on in the session parked at its step (parkStep)
@@ -6249,6 +6455,57 @@ async function reuseStateless(donor, key, opts, why, siblings = null) {
     ...donor.phases,
   })
   return { proc: donor, history: opts.history }
+}
+
+// Open a new conversation's session in the agy of one gone quiet
+// (findIdleDonor) instead of starting another. The quiet one's session is
+// parked first, without its folder, which stays with this agy: its
+// follow-up resumes the session in an agy and a folder of its own, from
+// where it was, as after the agy was stopped for being idle. Null when the
+// agy couldn't take the conversation; it is stopped, and one is started.
+async function reuseIdle(donor, key, opts, why) {
+  const previousKey = donor.convKey
+  const quietMs = Date.now() - donor.lastUsed
+  if (donor.canPark()) writeParked(donor, false, null, false)
+  else unpark(previousKey)
+  dropFromPool(donor)
+  try {
+    await donor.reuse(key, opts)
+  } catch {
+    donor.retiring = true
+    await donor.stop().catch(() => {})
+    return null
+  }
+  pool.set(key, donor)
+  donor.sessionReason = why
+  logSessionEvent(donor, why, {
+    fresh: true, resumed: false, spare: false, parked: false, reused: true, idle_reuse: true,
+    quiet_s: Math.round(quietMs / 1000),
+    history: Array.isArray(opts.history) ? opts.history.length : null,
+    ...donor.phases,
+  })
+  return { proc: donor, history: opts.history }
+}
+
+// The agy of a conversation quiet for reuseIdleMs() or longer, started as
+// this one would be (launch: the account's home, the binary, the folder,
+// media and search); the longest quiet first. As a spare does, it serves
+// any conversation of that launch: the user id and the session scope only
+// key conversations, and its own session is closed before it takes another.
+function findIdleDonor(opts, launch) {
+  if (!launch || process.env.AGY_BRIDGE_IDLE_REUSE === "0") return null
+  const ephemeral = freshToolless(opts) && (opts.nonstream || (!opts.sessionScope && !opts.workDir))
+  const quietSince = Date.now() - reuseIdleMs()
+  let best = null
+  for (const proc of pool.values()) {
+    if (!proc || proc.dead || proc.stopping || proc.retiring || proc.turn || !proc.closable ||
+      !proc.sessionId || !proc.hasSentFirstTurn || proc.lastUsed > quietSince || proc.lateUnsent ||
+      proc.bridgeEpoch !== bridgeEpoch || proc.launchKey !== launch || !sameAccount(proc) ||
+      proc.workDir !== opts.workDir) continue
+    if (awaitsLiveContinuation(proc) || (ephemeral && !isEphemeralProc(proc))) continue
+    if (!best || proc.lastUsed < best.lastUsed) best = proc
+  }
+  return best
 }
 
 // Bounded, content-free events: never log prompts, arguments, results or tool IDs.
@@ -6570,6 +6827,7 @@ async function recoverStaleTurn(ctx) {
     const reason = verdict.stale ? verdict.reason : "unmatched_results"
     logBridgeEvent(current, held, "reclaim", reason, ctx.acquireOpts)
     await reclaimStaleTurn(current, held)
+    await evictIdle()
     const { proc, history } = await acquireProcLocked(ctx.agy, ctx.convKey, ctx.acquireOpts, ctx.isFresh, true)
     const turn = await ctx.begin(proc, history)
     logBridgeEvent(proc, turn, "replay_started", reason, ctx.acquireOpts, { replaced_turn_id: held.turnId })
@@ -8513,11 +8771,17 @@ function sanitizeInputSchema(schema) {
   return out
 }
 
-// nativeSearch: the client offered its hosted web search, the batched
-// search (allowHosted) is off and native is on (a magpie that said
-// askedOnlySearches, nativeSearchOn): the model answers it with agy's own
-// search_web, not as a tool of the client's.
-function normalizeToolCatalog(body, allowHosted = hostedSearchEnabled(), native = false) {
+// nativeSearch: the client offered its hosted web search and native is on (a
+// magpie that said askedOnlySearches, nativeSearchOn): the model answers it
+// with agy's own search_web, not as a tool of the client's.
+// allowNativeFetch (native_web_fetch): such a session also gets magpie's
+// web_fetch, which agy has no tool for, bounded by nativeFetchLimits. A
+// hosted web_fetch the client declared is run as declared and its blocks
+// reach the client; the one added for a client that offered only its search
+// is the session's alone (declaredByClient false), and none do. With the
+// option off a client's hosted web_fetch is passed over: it was never a
+// client tool to hand back.
+function normalizeToolCatalog(body, native = false, allowNativeFetch = false) {
   const hostedTools = new Map()
   if (!Array.isArray(body.tools) || !body.tools.length) return { tools: [], hostedTools, nativeSearch: false }
   const choice = body.tool_choice
@@ -8527,8 +8791,10 @@ function normalizeToolCatalog(body, allowHosted = hostedSearchEnabled(), native 
   const tools = []
   let nativeSearch = false
   let nativeName = null
+  let clientHostedFetch = false
+  const fetchLimits = allowNativeFetch ? nativeFetchLimits() : null
   for (const tool of body.tools) {
-    if (!allowHosted && native && isHostedWebSearchTool(tool)) {
+    if (native && isHostedWebSearchTool(tool)) {
       const name = typeof tool.name === "string" && tool.name ? tool.name : "web_search"
       if (seen.has(name)) throw new UnsupportedContent(`duplicate tool ${name}`)
       seen.add(name)
@@ -8537,14 +8803,16 @@ function normalizeToolCatalog(body, allowHosted = hostedSearchEnabled(), native 
       nativeName = name
       continue
     }
-    const hosted = allowHosted ? buildHostedTool(tool) : null
-    if (hosted) {
-      const name = hosted.mcpTool.name
+    if (native && isHostedWebFetchTool(tool)) {
+      const name = typeof tool.name === "string" && tool.name.trim() ? tool.name.trim() : "web_fetch"
       if (seen.has(name)) throw new UnsupportedContent(`duplicate tool ${name}`)
       seen.add(name)
+      clientHostedFetch = true
+      if (!allowNativeFetch) continue
       if (selected && name !== selected) continue
+      const hosted = buildHostedTool(tool, { fetchBatch: fetchLimits.maxBatch })
       tools.push(hosted.mcpTool)
-      hostedTools.set(name, hosted.config)
+      hostedTools.set(name, { ...hosted.config, declaredByClient: true, limits: fetchLimits })
       continue
     }
     if (!tool || typeof tool.name !== "string" || !tool.name) {
@@ -8573,6 +8841,11 @@ function normalizeToolCatalog(body, allowHosted = hostedSearchEnabled(), native 
       description: typeof tool.description === "string" ? tool.description : "",
       inputSchema,
     })
+  }
+  if (native && allowNativeFetch && nativeSearch && !selected && !clientHostedFetch && !seen.has("web_fetch")) {
+    const hosted = buildHostedTool({ type: "web_fetch_20250910", name: "web_fetch" }, { fetchBatch: fetchLimits.maxBatch })
+    tools.push(hosted.mcpTool)
+    hostedTools.set(hosted.mcpTool.name, { ...hosted.config, declaredByClient: false, limits: fetchLimits })
   }
   if (selected && !tools.length && selected !== nativeName) throw new UnsupportedContent(`tool_choice names undeclared tool ${selected}`)
   return { tools, hostedTools, nativeSearch }
@@ -11954,26 +12227,45 @@ async function accountOfAuth(getAuth) {
 // none while the app's gateway is off there, else the one a turn's agy acp
 // gets (geminiDirArgs), with no gateway in it (plugins#1591).
 async function usageGeminiDir(agy) {
-  if (!appGatewayOn()) return { gateway: false, dir: null }
-  return { gateway: true, dir: (await geminiDirArgs(agy)).dir }
+  const home = currentHome()
+  if (!appGatewayOn()) return { gateway: false, dir: null, quiet: home ? path.join(home, ".gemini") : null }
+  const own = await geminiDirArgs(agy)
+  return { gateway: true, dir: own.dir, quiet: own.quiet ?? null }
 }
 
 // One usage reader per account: each holds its own last report.
 const usageReaders = new Map()
+// TIER_PLANS are the plans of the tiers agy acp's session/new names
+// (acpTier), as Google names them (loadCodeAssist's paidTier.name). agy's
+// /usage names no plan, so the plan an account came with stayed: one
+// moved from the Antigravity plugin as Google AI Pro read so after it
+// became Ultra (mayne_wong on X: g1-ultra-tier from acp). A tier not here
+// gives no plan rather than a made-up one.
+export const TIER_PLANS = { "g1-ultra-tier": "Google AI Ultra", "g1-pro-tier": "Google AI Pro" }
+
+// withPlan is a usage reading with the plan of the tier agy acp last named
+// for the account (ms().acpTier, kept in its saved catalog), when it is
+// one of TIER_PLANS and the reading names none
+function withPlan(result) {
+  const plan = TIER_PLANS[ms().acpTier]
+  return plan && result && !result.plan ? { ...result, plan } : result
+}
+
 // The accounts of agy's own told agy holds another (by email, lower case):
 // a read once agy holds them again says the sign-in works.
 const toldNotHeld = new Set()
 // printOnly: agy -p /usage alone (usage.mjs's fetchUsage); asked: the user
 // started the read, so an access token due to be renewed is renewed by
-// agy (usage.mjs's createUsageReader, plugins#1923)
-function readUsageOf(home, email = "", printOnly = false, asked = false) {
+// agy (usage.mjs's createUsageReader, plugins#1923); renew: the user
+// turned on the switch that has magpie's own reads renew it as well
+function readUsageOf(home, email = "", printOnly = false, asked = false, renew = false) {
   const key = home ?? ""
   let read = usageReaders.get(key)
   if (!read) {
     // agy acp, when the reading starts one (usage.mjs's servedQuota), is
     // run as a turn's is: the same flags and client name
     const acpArgs = async (agy) => [...await noDefaultCustomizationsArgs(agy), ...await telemetryArgs(agy)]
-    usageReaders.set(key, (read = createUsageReader(findAgy, { geminiDir: usageGeminiDir, acpArgs, clientInfo: CLIENT_INFO })))
+    usageReaders.set(key, (read = createUsageReader(findAgy, { geminiDir: usageGeminiDir, quietSummaries, acpArgs, clientInfo: CLIENT_INFO })))
   }
   return inAccount(home, async () => {
     if (email) {
@@ -11982,12 +12274,12 @@ function readUsageOf(home, email = "", printOnly = false, asked = false) {
       // out of reach, or agy's sign-in can't say whose it is (#1599): read
       // with the sign-in kept for it, when there is one
       const kept = stored?.state === "unreachable" || ownerUnknown(stored) ? keptFor(email) : null
-      if (kept) return readUsageOf(kept, "", printOnly, asked)
+      if (kept) return readUsageOf(kept, "", printOnly, asked, renew)
       if (ownerUnknown(stored) && anotherOwn(email)) return { windows: [], error: unknownOwnerError(email), signIn: "expired" }
       if (heldByAnother(stored, email)) {
         // kept while agy held it: read with its own sign-in
         const kept = keptFor(email)
-        const result = kept ? await readUsageOf(kept, "", printOnly, asked) : null
+        const result = kept ? await readUsageOf(kept, "", printOnly, asked, renew) : null
         if (result && result.signIn !== "expired") {
           return toldNotHeld.delete(email.toLowerCase()) && result.signIn === "kept" ? { ...result, signIn: "renewed" } : result
         }
@@ -12000,7 +12292,7 @@ function readUsageOf(home, email = "", printOnly = false, asked = false) {
     // windows map its own models even when usage runs before models().
     const agy = findAgy()
     if (agy) useAgyPath(agy)
-    const result = await read({ printOnly, asked })
+    const result = withPlan(await read({ printOnly, asked, renew }))
     if (email && !result.error && toldNotHeld.delete(email.toLowerCase()) && result.signIn === "kept") {
       return { ...result, signIn: "renewed" }
     }
@@ -12011,20 +12303,11 @@ function readUsageOf(home, email = "", printOnly = false, asked = false) {
 export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) => {
   keepAgyCurrent(findAgy)
   const magpie = input?.magpie
-  // `config` runs once when Magpie loads the plugin (`searches: true` passes
-  // client hosted search tools through without making agy-cli Magpie's own
-  // searcher). Latch that load-time decision so `config` and request handling
-  // stay in lockstep until Magpie reloads; `AGY_BRIDGE_HOSTED_SEARCH=0` still
-  // forces it off.
-  let latchedHostedSearch = null
-  const computeHostedSearch = () => hostedSearchEnabled(process.env, {
-    magpieOption: magpie?.option?.(PROVIDER_ID, HOSTED_SEARCH_OPTION),
+  // read for each request: it changes no config, so a change needs no reload
+  const nativeWebFetchForRequest = () => nativeWebFetchEnabled(process.env, {
+    magpieOption: magpie?.option?.(PROVIDER_ID, NATIVE_WEB_FETCH_OPTION),
     pluginOptions,
   })
-  const hostedSearchForRequest = () => {
-    if (hostedSearchForcedOff(process.env)) return false
-    return latchedHostedSearch !== null ? latchedHostedSearch : computeHostedSearch()
-  }
   return {
     // magpie's web search (Settings › Models › Web search), as the signed-in
     // account, through agy's own search_web; OpenCode ignores it
@@ -12037,21 +12320,49 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
       // (OpenCode ignores auth.options).
       options: [
         {
-          key: HOSTED_SEARCH_OPTION,
-          label: "Batched web search",
-          description: "Let the model submit up to 10 search queries or 3 page fetches in one step (running at most 2 at a time), using Magpie's configured search service. Off: Magpie runs searches one by one. Restart Magpie after changing.",
+          // plugins#1923: an account only watched for its quota has nothing
+          // that runs agy, so its access token is never renewed and every
+          // read magpie makes by itself says DUE_FOR_RENEWAL
+          key: USAGE_RENEW_OPTION,
+          label: "Renew sign-in for background reads",
+          description: "Let magpie's own usage reads run agy when its sign-in is due to be renewed, so an account you only watch keeps its quota current. Off: only a refresh you start, or a chat, renews it.",
+          confirm: "If a renewal fails, agy can open Google's sign-in page in your browser while you're away (on Windows above all). Turn it on?",
           default: false,
           labels: {
-            zh: "批量联网搜索",
-            "zh-TW": "批次聯網搜尋",
-            ja: "一括Web検索",
-            de: "Gebündelte Websuche",
+            zh: "后台读取时续期登录",
+            "zh-TW": "背景讀取時續期登入",
+            ja: "バックグラウンドの読み取りでサインインを更新",
+            de: "Anmeldung bei Hintergrundabfragen erneuern",
           },
           descriptions: {
-            zh: "让模型一步内提交最多 10 个搜索词或 3 个网页抓取请求（每次最多同时执行 2 个），仍使用你在 Magpie 里配置的搜索服务。关闭时由 Magpie 逐条搜索。修改后需重启 Magpie。",
-            "zh-TW": "讓模型一步內提交最多 10 個搜尋詞或 3 個網頁擷取請求（每次最多同時執行 2 個），仍使用你在 Magpie 裡設定的搜尋服務。關閉時由 Magpie 逐條搜尋。修改後需重啟 Magpie。",
-            ja: "1ステップで最大10件の検索または最大3件のページ取得をまとめて送れます（同時実行は最大2件）。Magpieに設定済みの検索サービスを使い、オフ時は1件ずつ検索します。変更後はMagpieを再起動してください。",
-            de: "Lässt das Modell in einem Schritt bis zu 10 Suchanfragen oder 3 Seitenabrufe einreichen (maximal 2 gleichzeitig) über Magpies eingerichteten Suchdienst. Aus: Magpie sucht einzeln. Nach dem Ändern Magpie neu starten.",
+            zh: "magpie 自己读取额度时，若 agy 的登录待续期，也运行 agy 续期，只用来看额度的账号也能保持最新。关闭时只有你自己点的刷新或一次对话会续期。",
+            "zh-TW": "magpie 自己讀取額度時，若 agy 的登入待續期，也執行 agy 續期，只用來看額度的帳號也能保持最新。關閉時只有你自己按的重新整理或一次對話會續期。",
+            ja: "agy のサインインが更新時期のとき、magpie 自身の使用量の読み取りでも agy を実行して更新します。クォータを見るだけのアカウントも最新に保てます。オフ時は自分で始めた更新か会話でのみ更新されます。",
+            de: "Lässt Magpies eigene Nutzungsabfragen agy ausführen, wenn seine Anmeldung erneuert werden muss, damit ein nur beobachtetes Konto aktuell bleibt. Aus: Nur eine selbst gestartete Aktualisierung oder ein Chat erneuert sie.",
+          },
+          confirms: {
+            zh: "续期失败时，agy 可能在你不在时于浏览器中打开 Google 登录页（Windows 上尤其如此）。要开启吗？",
+            "zh-TW": "續期失敗時，agy 可能在你不在時於瀏覽器中開啟 Google 登入頁（Windows 上尤其如此）。要開啟嗎？",
+            ja: "更新に失敗すると、不在の間に agy がブラウザで Google のサインインページを開くことがあります（特に Windows）。オンにしますか？",
+            de: "Schlägt eine Erneuerung fehl, kann agy die Google-Anmeldeseite im Browser öffnen, während Sie nicht da sind (vor allem unter Windows). Einschalten?",
+          },
+        },
+        {
+          key: NATIVE_WEB_FETCH_OPTION,
+          label: "Web fetch in native search",
+          description: "When agy answers a client's web search with its own search, also give the model a web_fetch tool that reads pages through Magpie (public addresses only).",
+          default: false,
+          labels: {
+            zh: "原生搜索附带网页抓取",
+            "zh-TW": "原生搜尋附帶網頁擷取",
+            ja: "ネイティブ検索でページ取得",
+            de: "Seitenabruf bei nativer Suche",
+          },
+          descriptions: {
+            zh: "agy 用自带搜索回答客户端的联网搜索时，同时给模型一个由 Magpie 读取网页的 web_fetch 工具（仅访问公网地址）。",
+            "zh-TW": "agy 用自帶搜尋回答用戶端的聯網搜尋時，同時給模型一個由 Magpie 讀取網頁的 web_fetch 工具（僅存取公網位址）。",
+            ja: "agy が自身の検索でクライアントの Web 検索に答えるとき、Magpie がページを読む web_fetch ツールもモデルに渡します（公開アドレスのみ）。",
+            de: "Beantwortet agy die Websuche eines Clients mit seiner eigenen Suche, erhält das Modell zusätzlich ein web_fetch-Tool, das Seiten über Magpie liest (nur öffentliche Adressen).",
           },
         },
       ],
@@ -12090,7 +12401,10 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
         // saved without its email, beside another account of agy's own:
         // whose agy's sign-in is can't be told for it (#1599)
         if (given && !home && !email && anotherOwn("")) return { windows: [], error: unknownOwnerError(""), signIn: "expired" }
-        return readUsageOf(home, email, printOnly === true, asked === true)
+        // the user's switch (USAGE_RENEW_OPTION), read at each call: a
+        // change in magpie holds from the next read on
+        const renew = usageRenewEnabled(process.env, { magpieOption: magpie?.option?.(PROVIDER_ID, USAGE_RENEW_OPTION), pluginOptions })
+        return readUsageOf(home, email, printOnly === true, asked === true, renew)
       },
       // magpie's "Import accounts from a file…" (OpenCode ignores it): the
       // retired Antigravity plugin's sign-ins, which magpie's Move hands over
@@ -12216,6 +12530,7 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
                 noDefaultCustomizationsArgs,
                 telemetryArgs,
                 geminiDirArgs,
+                quietSummaries,
                 refusalNow,
                 classifyAgyFailure,
                 jsonError,
@@ -12305,7 +12620,7 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
                 const done = await runAgentSummary(summary, {
                   model,
                   signal: init?.signal ?? fetchInput?.signal,
-                  deps: { agyPath: agy, agyTooOld, clientInfo: CLIENT_INFO, noDefaultCustomizationsArgs, telemetryArgs, geminiDirArgs, refusalNow, classifyAgyFailure },
+                  deps: { agyPath: agy, agyTooOld, clientInfo: CLIENT_INFO, noDefaultCustomizationsArgs, telemetryArgs, geminiDirArgs, quietSummaries, refusalNow, classifyAgyFailure },
                 })
                 return bufferedAnthropicResponse(body, {
                   msgId: "msg_" + randomUUID().replace(/-/g, "").slice(0, 24),
@@ -12335,21 +12650,7 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
             const instructions = sessionInstructions(body, callerWorkDir)
 
             try {
-              const hostedSearchActive = hostedSearchForRequest()
-              // When hosted_search is on and a user manually selects agy-cli/<model>
-              // as Magpie's searcher, Magpie rewrites User-Agent to magpie/<ver>
-              // (gateway.go userAgentFor) and forwards x-magpie-caller-agent: agy-cli
-              // on the loopback MCP hop; refuse immediately before recursing.
-              const callerAgent = (requestHeader(fetchInput, init, "x-magpie-caller-agent") || "").trim().toLowerCase()
-              if (hostedSearchActive && callerAgent === PROVIDER_ID) {
-                return jsonError(
-                  400,
-                  "agy-cli cannot act as magpie's model searcher while hosted_search is enabled; select another searcher or a search API in Settings › Models › Web search",
-                  undefined,
-                  { noRetry: true },
-                )
-              }
-              const { tools, hostedTools, nativeSearch } = normalizeToolCatalog(body, hostedSearchActive, magpie?.askedOnlySearches === true && nativeSearchOn())
+              const { tools, hostedTools, nativeSearch } = normalizeToolCatalog(body, magpie?.askedOnlySearches === true && nativeSearchOn(), nativeWebFetchForRequest())
               for (const message of body.messages) {
                 if (message.role !== "assistant" || !Array.isArray(message.content)) continue
                 for (const block of message.content) {
@@ -12367,7 +12668,7 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
                 logBridgeEvent(null, null, "layout_flip", "layout_canonicalized",
                   { reqId, convKey, layout, nonstream: body.stream === false })
               }
-              const acquireOpts = { model, selection, tools, hostedTools, hostedSearchActive, workDir, instructions, history: trailing.history,
+              const acquireOpts = { model, selection, tools, hostedTools, workDir, instructions, history: trailing.history,
                 messages: body.messages, layout, nonstream: body.stream === false, reqId, convKey,
                 legacyConvKey: legacyConvKey !== convKey ? legacyConvKey : "",
                 hasToolResults: resultBlocks.length > 0, compaction: isCompactionTurn(trailing.messages),
@@ -12663,8 +12964,6 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
     config: async (cfg) => {
       cfg.provider ??= {}
       const was = cfg.provider[PROVIDER_ID] ?? {}
-      const searches = computeHostedSearch()
-      latchedHostedSearch = searches
       // Each model answers a client's web search with agy's own
       // search_web (normalizeToolCatalog's nativeSearch), so magpie sends
       // that search on to it instead of searching for it (tmr11235 on X).
@@ -12675,7 +12974,7 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
       const native = magpie?.askedOnlySearches === true && nativeSearchOn()
       cfg.provider[PROVIDER_ID] = {
         npm: NPM_ANTHROPIC,
-        ...(searches || native ? { searches: true } : {}),
+        ...(native ? { searches: true } : {}),
         ...was,
         name: was.name || PROVIDER_NAME,
       }
