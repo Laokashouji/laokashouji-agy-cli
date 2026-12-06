@@ -2128,6 +2128,54 @@ test("agy 1.5.10's banned-account ending fails the turn as a no-retry 403, strea
   })
 })
 
+// agy 1.5.24, a banned account (plugins#2084, yumi233): the same sentence,
+// then the appeal link agy writes under it ("Submit Appeal" is agy's own
+// label). The link after the notice made it read as the model quoting it,
+// and the whole reply was a 200 that no other account was asked after.
+const BANNED_1524 = "\n⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n\nSubmit Appeal: https://antigravity.google.com/appeal\n"
+
+test("plugins#2084: agy 1.5.24's banned ending with its appeal link fails the turn as a no-retry 403", async () => {
+  // whole, cut inside the notice, cut inside the link's label and inside its URL
+  for (const chunks of [
+    [BANNED_1524],
+    [BANNED_1524.slice(0, 20), BANNED_1524.slice(20)],
+    [BANNED_1524.slice(0, 150), BANNED_1524.slice(150, 160), BANNED_1524.slice(160)],
+    [BANNED_1524.slice(0, -20), BANNED_1524.slice(-20, -1), BANNED_1524.slice(-1)],
+  ]) {
+    await withKit({}, async (kit) => {
+      markerAgent(kit, chunks)
+      const response = await kit.request(baseBody({ metadata: { user_id: "banned-1524" },
+        messages: [{ role: "user", content: "111" }] }))
+      const text = await response.text()
+      const error = sseError(text)
+      assert.equal(error.type, "permission_error")
+      assert.equal(error.status, 403)
+      assert.equal(error.noRetry, true)
+      assert.match(error.message, /disabled this account's access[\s\S]*Terms of Service[\s\S]*appeal/)
+      assert.ok(!text.includes("⚠") && !text.includes("Submit Appeal"), "no banner reaches the client")
+    })
+  }
+  await withKit({}, async (kit) => {
+    markerAgent(kit, [BANNED_1524.trimStart()])
+    const response = await kit.request(baseBody({ metadata: { user_id: "banned-1524-json" },
+      messages: [{ role: "user", content: "111" }], stream: false }))
+    assert.equal(response.status, 403)
+    assert.equal(response.headers.get("x-should-retry"), "false")
+    assert.equal((await response.json()).error.type, "permission_error")
+  })
+})
+
+test("plugins#2084: the model quoting the banned notice and a link, then going on, is still its reply", async () => {
+  const quoted = BANNED_1524 + "\nThat is what agy prints when Google has disabled the account."
+  await withKit({}, async (kit) => {
+    markerAgent(kit, [quoted.slice(0, 160), quoted.slice(160)])
+    const parsed = await readSse(await kit.request(baseBody({ metadata: { user_id: "banned-1524-quoted" },
+      messages: [{ role: "user", content: "what does a banned agy print?" }] })))
+    assert.equal(parsed.error, null)
+    assert.equal(replyText(parsed), quoted)
+  })
+})
+
 // dmiedog (#1563): a suspended account's request failed with the banned
 // ending, magpie read the stream's 403 as a 502 and tried again, ten
 // times in a minute, and each try started a new agy session that asked
@@ -2175,6 +2223,81 @@ test("#1563: a disabled account's next requests are refused with no agy session,
       }
     })
   }
+})
+
+// nowayjose2022 on X (12-05): Claude Code through magpie said the account
+// was disabled while the same Google account answered in the web and in
+// the agy app. agy's own home is whichever Google account agy holds: the
+// hold of a banned account agy held before, and the agy started on it,
+// answered for the working account agy was signed in to since, and magpie
+// rested that one a month on the 403. agy's keyring here is the real
+// go-keyring value agy writes (id_token_email names the account).
+const signedIn = (email, access = "ya29." + email) => "go-keyring-base64:" + Buffer.from(JSON.stringify({
+  token: { access_token: access, refresh_token: "1//" + email, expiry: "0001-01-01T00:00:00Z" },
+  auth_method: "consumer", id_token_email: email,
+})).toString("base64") + "\n"
+
+async function postAs(kit, email, body) {
+  const loaded = await kit.plugin.auth.loader(async () => ({ type: "oauth", key: "agy", metadata: { email } }))
+  return loaded.fetch(MESSAGES_URL, { method: "POST", body: JSON.stringify(body) })
+}
+
+// agy's keyring now holds keyring, read again by the bridge (its cached
+// read lasts 30s; the first request after it may still see the old one)
+async function agyNowHolds(kit, options, keyring, email) {
+  options.storedSignIn = keyring
+  kit.clock.advance(60_000)
+  const loaded = await kit.plugin.auth.loader(async () => ({ type: "oauth", key: "agy", metadata: { email } }))
+  await loaded.fetch("agy://local/v1/messages/count_tokens", { method: "POST", body: JSON.stringify(baseBody()) })
+  for (let i = 0; i < 20; i++) await tick()
+}
+
+test("a disabled hold is the refused Google account's: agy signed in to another is asked, in an agy of its own", async () => {
+  const options = { platform: "darwin", storedSignIn: signedIn("a@example.com") }
+  await withKit(options, async (kit) => {
+    markerAgent(kit, [BANNED_1510.slice(0, 20), BANNED_1510.slice(20)])
+    const body = baseBody({ metadata: { user_id: "switch-1" }, messages: [{ role: "user", content: "hello" }] })
+    const first = await postAs(kit, "a@example.com", body)
+    assert.equal(sseError(await first.text()).status, 403)
+    assert.equal(prompts(kit).length, 1)
+    assert.equal(kit.acpSpawns.length, 1)
+    // the same account, its token renewed: still held, nothing sent
+    await agyNowHolds(kit, options, signedIn("a@example.com", "ya29.renewed"), "a@example.com")
+    const renewed = await postAs(kit, "a@example.com", body)
+    assert.equal(renewed.status, 403)
+    assert.match((await renewed.json()).error.message, /disabled this account's access/)
+    assert.equal(prompts(kit).length, 1, "a renewed sign-in of the disabled account reached Google")
+    // agy is signed in to b now (the Antigravity app, or a terminal)
+    await agyNowHolds(kit, options, signedIn("b@example.com"), "b@example.com")
+    markerAgent(kit, ["fine"])
+    const parsed = await readSse(await postAs(kit, "b@example.com", body))
+    assert.equal(parsed.error, null, JSON.stringify(parsed.error))
+    assert.equal(replyText(parsed), "fine")
+    assert.equal(prompts(kit).length, 2)
+    assert.equal(kit.acpSpawns.length, 2, "b's request went on in the agy started as a")
+  })
+})
+
+test("a conversation goes on in a new agy once agy holds another Google account, not in the one started on the first", async () => {
+  const options = { platform: "darwin", storedSignIn: signedIn("a@example.com") }
+  await withKit(options, async (kit) => {
+    markerAgent(kit, ["done"])
+    const opening = [{ role: "user", content: "hello" }]
+    const first = await readSse(await postAs(kit, "a@example.com", baseBody({ metadata: { user_id: "switch-2" }, messages: opening })))
+    assert.equal(replyText(first), "done")
+    const next = baseBody({ metadata: { user_id: "switch-2" }, messages: [...opening,
+      { role: "assistant", content: [{ type: "text", text: "done" }] }, { role: "user", content: "next" }] })
+    // a renewed token is the same account: the conversation stays in its agy
+    await agyNowHolds(kit, options, signedIn("a@example.com", "ya29.renewed"), "a@example.com")
+    assert.equal(replyText(await readSse(await postAs(kit, "a@example.com", next))), "done")
+    assert.equal(kit.acpSpawns.length, 1, "a renewed token started a new agy")
+    await agyNowHolds(kit, options, signedIn("b@example.com"), "b@example.com")
+    const later = baseBody({ metadata: { user_id: "switch-2" }, messages: [...next.messages,
+      { role: "assistant", content: [{ type: "text", text: "done" }] }, { role: "user", content: "and then" }] })
+    const parsed = await readSse(await postAs(kit, "b@example.com", later))
+    assert.equal(parsed.error, null, JSON.stringify(parsed.error))
+    assert.equal(kit.acpSpawns.length, 2, "b's request went on in the agy started as a")
+  })
 })
 
 test("#1563: the disabled hold ends after ten minutes, and the account is asked again", async () => {
@@ -2473,9 +2596,9 @@ for (const [scenario, log] of [
 
 // Magpie's quotaResetAfter in internal/gateway/routing.go.
 const quotaResetAfter = /\b(?:quota will reset after|(?:individual|third-party) quota reached\b[^\n]{0,160}?\bresets in) ((?:\d+h)?(?:\d+m)?(?:\d+(?:\.\d+)?s)?)/i
-for (const [code, reset, duration] of [
-  ["code 429", "Your quota will reset after 80.5s", "80.5s"],
-  ["RESOURCE_EXHAUSTED", "Resets in 1h18m40s", "1h18m40s"],
+for (const [code, reset, duration, seconds] of [
+  ["code 429", "Your quota will reset after 80.5s", "80.5s", 81],
+  ["RESOURCE_EXHAUSTED", "Resets in 1h18m40s", "1h18m40s", 4720],
 ]) {
   test(`agy safety pre-check fallback carries its quota reset of ${duration}`, async () => {
     await withKit({ env: { AGY_BRIDGE_CAPACITY_POLL_MS: "50" } }, async (kit) => {
@@ -2488,9 +2611,12 @@ for (const [code, reset, duration] of [
       assert.equal(response.status, 429)
       const { error } = await response.json()
       assert.equal(quotaResetAfter.exec(error.message)?.[1], duration, error.message)
+      assert.equal(response.headers.get("retry-after"), String(seconds))
       assert.deepEqual(error, {
         type: "rate_limit_error",
         message: `agy bridge: Antigravity safety pre-check was rate limited (code 429). Your quota will reset after ${duration}.`,
+        // in whole seconds, rounded up (plugins#1416)
+        resets_in_seconds: seconds,
       })
       assert.ok(kit.acpLog.some(({ method }) => method === "session/cancel"))
     })
@@ -2708,6 +2834,8 @@ for (const split of [false, true]) {
           message: ending === "reset"
             ? "agy bridge: Antigravity quota reached: " + QUOTA_LINE.replace(/^⚠ /, "")
             : "agy bridge: Antigravity safety pre-check was rate limited (code 429). Your quota will reset after 2s.",
+          // the reset it names, as magpie reads a rest (plugins#1416)
+          resets_in_seconds: ending === "reset" ? 4720 : 2,
         })
         assert.equal(kit.acpLog.some(({ method }) => method === "session/cancel"), ending === "ordinary text")
       })
