@@ -40,6 +40,8 @@ OpenCode、Claude Code 等客户端经由 Magpie 调用 agy 向本插件开放�
   分几条提示词发完，除最后一条外每条都在模型回答前取消，直到模型的窗口
   （`AGY_BRIDGE_MAX_REPLAY_BYTES`）；放不下的较早历史会明确告诉模型。magpie 的 image-slim 把较早的图片换成占位文字（Codex 上是整段
   view_image 结果换成一行字），或 magpie 为满足大小、图片数上限省去较早的图片时，会话照常复用。
+  工具调用还没答完时，客户端把较早的历史缩减了（折叠成自己格式的摘要、删掉较早的步骤、清空旧的工具结果）也一样：
+  agy 同一次生成里排在后面的调用照常送到。
   Claude Code 用 Bash `cd` 换了工作目录，或 ToolSearch 在一轮中途加载了工具时也一样：这一轮
   在同一个会话里接着做，新工具已列出。子 agent（Task）和 Claude Code 自己的附带请求（标题、
   摘要）是各自独立的对话，各开各的会话。每开一个新会话，插件宿主的日志里会有一行
@@ -198,6 +200,10 @@ magpie plugin add @magpie-community/opencode-agy-cli-auth
    Google 账号」。新账号有自己的 agy 主目录（`~/.local/state/magpie-agy-bridge/accounts/`
    下），它的登录保存在那个目录里的文件中，不动系统钥匙串里原来那个账号。每个账号单独一行，
    用量分开显示，可以像其他 provider 的账号一样切换和轮换。
+   这样的账号运行 agy 时 HOME 是它自己的主目录，但 mise、asdf、volta、rustup/cargo、pyenv、
+   rbenv、nodenv 这些工具管理器的目录仍指向你真正的 home（或你设的 `XDG_*_HOME`）：用 mise
+   等装的 agy、以及 agy 运行的这类工具照常找得到（0.1.233 起；之前会报
+   `mise ERROR agy is not a valid shim`，#2164）。你自己设过的 `MISE_DATA_DIR` 等变量原样保留。
    agy 自己只保存一个 Google 账号。为了让 agy 当前的账号在 agy 换登别的账号（比如在终端里）
    之后还能用，插件会把它的登录按 agy 存的原样复制一份，放到上面那个目录下它自己的主目录
    （`own…`，文件只有你自己能读）。agy 换到别的账号后，这个账号的用量、模型和请求就用这份
