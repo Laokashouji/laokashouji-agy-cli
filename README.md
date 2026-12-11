@@ -76,10 +76,9 @@ agy 连接 `--ide-mcp-port` 时会运行 `nc 127.0.0.1 <端口>`。插件在 agy
   历史保留。`agy models` 带 `--settings '{"modelProvider":""}'` 运行，所以
   settings.json 里的 `"modelProvider": "gemini"`（AI Studio 密钥）不影响这里的列表，
   列出的是 Google 账号的模型；AI Studio 密钥请在 Magpie 的 Providers 页加成 Google Gemini。
-  Orchestrator（Neon、Carbon、Argon）不列出（0.1.72 起）：它由一个规划模型和 Gemini 4 Hydrogen
-  配合，Hydrogen 要用 agy 自己的工具改文件、跑命令，而本插件只让模型用客户端的工具，所以经过这里
-  它只剩规划模型本身。点名 Orchestrator 的请求返回 400，并说明该选哪个型号（Neon、Carbon 或
-  Argon，各有思考档位）。
+  Orchestrator（Neon、Carbon、Argon）在 agy 开放时一并列出（0.1.244 起）：它的规划模型与
+  Gemini 4 Hydrogen 之间仅通过会话内的 `exit_plan_mode` / `enter_plan_mode` 交接，不直接碰磁盘；
+  本插件在 Orchestrator 会话中额外放行这两个切换工具，其余读写文件和命令仍全部走客户端的工具。
 - **流式输出与思考摘要**：思考摘要以 `thinking` 块返回，设置 `AGY_BRIDGE_THINKING=0` 可关闭。
 - **图片输入**：支持内联 base64 的 PNG、JPEG、GIF、WebP。需要 agy 1.5.0 或更新版本，
   因为图片能力要由 ACP 服务端声明。工具返回的图片（如 `read` 读到的截图）也作为提示里的
@@ -102,6 +101,9 @@ agy 连接 `--ide-mcp-port` 时会运行 `nc 127.0.0.1 <端口>`。插件在 agy
 - **隔离运行**：桥接在临时工作区启动 agy 的默认 Agent，不传 `--add-dir`，也不加载全局 MCP
   配置。模型仍能看到 agy 的内置工具。工作区钩子允许客户端 `ide-tools` 调用，有音频或视频时
   也允许 agy 的 `read_file` 或 `view_file`。桥接仍检查权限。客户端工具在客户端自己的权限下运行。
+  agy 给模型的函数名是 `mcp_ide-tools_<工具名>`，最多 64 个字符；超过 50 个字符的工具名（比如
+  Claude Code 插件的 `mcp__plugin_<插件>_<服务器>__<工具>`）以一个 50 个字符的名字交给 agy（整名的哈希加名字末尾），
+  调用和权限请求再换回客户端自己的名字（0.1.248 起）。
 - **助手预填**：以 assistant 结尾的预填请求（SillyTavern 预设、继续写、bot 框架）不再
   400 拒绝：预填留在本轮并渲染为续写载体，会话跨轮保持对齐，见下文「助手预填」。
 - **原生联网搜索**（0.1.203 起）：客户端请求里带了 Anthropic 的 `web_search` 工具时，模型用 agy 自己的
@@ -338,6 +340,7 @@ macOS 上，以 LaunchDaemon 方式运行的 Magpie 不在你的登录会话里�
 | `AGY_BRIDGE_STATE_FILE` | `$XDG_STATE_HOME/magpie-agy-bridge/sessions.json` | 会话状态文件路径 |
 | `AGY_BRIDGE_IDE_CALL_DEADLINE_MS` | 150000 | 工具运行超过该时间仍未结束时，先返回 "still running" |
 | `AGY_BRIDGE_START_TIMEOUT_MS` / `_TURN_TIMEOUT_MS` / `_TOOL_TIMEOUT_MS` | 60 秒 / 5 分钟 / 30 分钟 | 进程启动、agy 无输出、等待客户端工具结果的超时 |
+| `AGY_BRIDGE_SESSION_MCP_MS` | 6000 | agy 在会话打开几秒后才加载会话的 MCP 服务器（客户端的工具也在其中），只给 5 秒。超时的话日志里会有 `Failed to preload the session's MCP servers`，这个会话的每条提示词都看不到客户端的工具（#2297）。带工具的会话发第一条提示词前，先等 agy 在日志里写出 `Preloading N MCP servers of the session`，再等这么久没有失败。失败的会话换一个新的 agy 重开，最多两次，仍失败就返回 502。这么久都没等到这一行就照常继续，这个 agy 之后不再等；之前的会话已加载成功的 agy 也不再等 |
 | `AGY_BRIDGE_DETACHED_EVICT_MS` | 30000 | 客户端已断开的挂起工具回合，最多占用进程池槽位这么久 |
 | `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688（112 KiB） | 一条提示词的字节预算（agy 会把一条提示词截在 128 KiB） |
 | `AGY_BRIDGE_MAX_REPLAY_BYTES` | 模型窗口减去输出和 32K token，按每 token 2 字节算（插件不认识的模型为 384 KiB） | 新会话重放历史的字节预算，需要几条提示词就分几条发（agy 1.5.17 起）；超出的部分不发，并告诉模型 |

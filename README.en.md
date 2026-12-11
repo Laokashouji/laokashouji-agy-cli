@@ -120,12 +120,11 @@ MCP server. The control port listens on loopback only, with a token per process.
   `"modelProvider": "gemini"` (AI Studio key) in settings.json doesn't change
   this list: it lists the Google account's models. An AI Studio key is added on
   magpie's Providers page as Google Gemini.
-  Orchestrator (Neon, Carbon, Argon) is not listed (since 0.1.72): it pairs a
-  planner with Gemini 4 Hydrogen, which edits files and runs commands with
-  agy's own tools, and this plugin lets the model use only the client's tools,
-  so through it Orchestrator would be its planner alone. A request naming one
-  gets a 400 that says which model to choose instead (Neon, Carbon or Argon,
-  each with its thinking levels).
+  Orchestrator (Neon, Carbon, Argon) is listed whenever agy offers it (since
+  0.1.244): its planner hands off to Gemini 4 Hydrogen and back via agy's
+  in-session `exit_plan_mode` / `enter_plan_mode` tools without touching the
+  disk. Orchestrator sessions additionally allow those two handoff tools while
+  keeping all file edits and commands on the client's own tools.
 - **Streaming with thought summaries**: summaries come back as `thinking` blocks.
   Set `AGY_BRIDGE_THINKING=0` to turn them off.
 - **Image input**: inline base64 PNG, JPEG, GIF and WebP. This needs agy 1.5.0 or
@@ -166,6 +165,11 @@ MCP server. The control port listens on loopback only, with a token per process.
   client under its own permissions. Set `AGY_BRIDGE_ALLOW_AGY_TOOLS=1` to start
   the bridge session with `--dangerously-skip-permissions` and let agy's own
   tools through.
+  agy names a client tool `mcp_ide-tools_<name>` to the model, 64 characters
+  at most. Since 0.1.248 a tool whose name is longer than 50 characters (Claude
+  Code's plugin tools, `mcp__plugin_<plugin>_<server>__<tool>`) is listed to agy
+  under a 50-character name (a hash of the whole name, then its end), and its
+  calls and permission asks go back to the client under the client's name.
 - **Assistant prefill**: requests that end with a text-only assistant message
   (SillyTavern presets, "continue"/"impersonate", bot frameworks) are served
   instead of rejected; the session ledger stays aligned across turns. See
@@ -524,6 +528,7 @@ The plugin gets these from magpie's own process, so set them before magpie start
 | `AGY_BRIDGE_STATE_FILE` | `$XDG_STATE_HOME/magpie-agy-bridge/sessions.json` | Where resumable session records are kept |
 | `AGY_BRIDGE_IDE_CALL_DEADLINE_MS` | 150000 | After this long, a still-running client tool gets a "still running" reply |
 | `AGY_BRIDGE_START_TIMEOUT_MS` / `_TURN_TIMEOUT_MS` / `_TOOL_TIMEOUT_MS` | 60 s / 5 min / 30 min | Limits for process startup, agy silence, and waiting on a client tool result |
+| `AGY_BRIDGE_SESSION_MCP_MS` | 6000 | agy loads a session's MCP servers, the client's tools among them, seconds after the session opens, and gives them 5s. If they miss it, its log says `Failed to preload the session's MCP servers`, and every prompt of that session goes without the client's tools (#2297). A session that declares tools waits, before its first prompt, for agy to log `Preloading N MCP servers of the session`, then this long with no failure. A failed session opens again in a new agy, twice at most, and then the request fails with a 502. If the preload line doesn't come within this time, the session goes on, and that agy isn't waited for again. Neither is an agy whose earlier session had them |
 | `AGY_BRIDGE_DETACHED_EVICT_MS` | 30000 | How long a suspended tool turn whose client disconnected may keep its pool slot |
 | `AGY_BRIDGE_MAX_PROMPT_BYTES` | 114688 (112 KiB) | Byte budget for one prompt (agy cuts a prompt at 128 KiB) |
 | `AGY_BRIDGE_MAX_REPLAY_BYTES` | the model's window less its output and 32K tokens, at 2 bytes a token (384 KiB for a model the plugin doesn't know) | Byte budget for history replayed into a new session, over as many prompts as it takes (agy 1.5.17+); history past it is left out and the model is told |

@@ -288,6 +288,39 @@ test("a parked conversation in another directory resumes only with the same nati
   }
 })
 
+test("a parked Orchestrator session follows a directory change only while its plan tools are still requested", async () => {
+  const orchestrator = "gemini-pro-orchestrator-neon"
+  const regular = "gemini-4-neon"
+  for (const nextModel of [orchestrator, regular]) {
+    await withKit({
+      env: { AGY_BRIDGE_MAX_PROCS: "1" }, sessionResume: true,
+      offeredModels: [[orchestrator, "Orchestrator (Neon)"], [regular, "Gemini 4 Neon"]],
+    }, async (kit) => {
+      const dirA = dirHeaders(makeDir(kit, "plan-a"))
+      const dirB = dirHeaders(makeDir(kit, "plan-b"))
+      const body = baseBody({ model: orchestrator })
+      const sessions = []
+      kit.defaultPrompt = async (agent) => {
+        sessions.push(agent.sessionId)
+        await agent.text("reply")
+        return { stopReason: "end_turn", usage: USAGE }
+      }
+      const first = await readSse(await kit.request(body, dirA))
+      await readSse(await kit.request({ ...body, model: regular, messages: [{ role: "user", content: "other conversation" }] }, dirB))
+      const next = await readSse(await kit.request({
+        ...body, model: nextModel,
+        messages: [...body.messages, { role: "assistant", content: first.content }, { role: "user", content: "continue" }],
+      }, dirB))
+      assert.equal(next.stopReason, "end_turn")
+      assert.equal(sessions.length, 3)
+      assert.notEqual(sessions[1], sessions[0])
+      assert.equal(sessions[2] === sessions[0], nextModel === orchestrator)
+      const resumes = kit.acpLog.filter(item => item.method === "session/resume")
+      assert.deepEqual(resumes.map(item => item.params.sessionId), nextModel === orchestrator ? [sessions[0]] : [])
+    })
+  }
+})
+
 test("genuine system prompt change still drops the live session with reason instructions", async () => {
   await withKit({}, async (kit, stderr) => {
     const dirA = makeDir(kit, "sys-a")
