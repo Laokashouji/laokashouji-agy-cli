@@ -142,7 +142,7 @@ agy 连接 `--ide-mcp-port` 时会运行 `nc 127.0.0.1 <端口>`。插件在 agy
   搜索返回错误并说明是哪一种（0.1.160 起）。agy 没有搜索、而是以它自己的提示结束这一轮时，错误带上提示对应的
   状态：额度或 AI 积分用完为 429（agy 给出恢复时间时作为 `retryAfter`），未登录为 401，账号被停用、待验证或
   被拒绝为 403，繁忙为 503。遇到 401、403、429 时，Magpie 会让这个账号暂停搜索，改用下一个账号（0.1.170 起）。
-- **额度查看**：在 Magpie 里查看 agy 订阅的用量窗口。每个模型的窗口（它所在额度池用得最多的那个）也是 Magpie 路由给这个模型排账号的依据：路由组按剩余额度排它，额度池用完的模型会让给下一个成员。agy 的 `/usage` 报告不带账号套餐；套餐取自 agy acp 开会话时报的档位（g1-ultra-tier 和 g1-ultra-lite-tier 为 Google AI Ultra，g1-pro-tier 为 Google AI Pro，其他档位用 agy acp 给它的名字），所以一个账号升级后，从 Antigravity 插件搬来时记下的旧套餐会换成新的（0.1.208；其他档位自 0.1.235）。没有名字的档位不显示套餐。
+- **额度查看**：在 Magpie 里查看 agy 订阅的用量窗口。每个模型的窗口（它所在额度池用得最多的那个）也是 Magpie 路由给这个模型排账号的依据：路由组按剩余额度排它，额度池用完的模型会让给下一个成员。agy 的 `/usage` 报告不带账号套餐；套餐取自 agy acp 开会话时报的档位（g1-ultra-tier 和 g1-ultra-lite-tier 为 Google AI Ultra，g1-pro-tier 为 Google AI Pro；agy acp 给的名字是套餐名加后缀时（如试用或赠送账号的「Google AI Pro · Trial」）保留这个名字（0.1.251 起）；其他档位用 agy acp 给它的名字），所以一个账号升级后，从 Antigravity 插件搬来时记下的旧套餐会换成新的（0.1.208；其他档位自 0.1.235）。没有名字的档位不显示套餐。
 
 ## 助手预填（assistant prefill）
 
@@ -453,6 +453,10 @@ URL、`/learn.`、`/Learn`、`` `/learn` `` 和 `/skill:learn` 在 agy 看来不
   结尾是 "⚠ Third-party quota reached. Please switch to Gemini models … Resets in 3h22m19s."
   （这个账号 Claude 和 GPT-OSS 的额度用完，Gemini 的还在）时也一样结束本轮，magpie 让这个模型
   歇到重置，改问下一个账号或模型，这个账号的 Gemini 模型照常可用。
+  agy 后来把这个结尾改成了 "⚠ 5-hour third-party usage limit reached. Switch to Gemini models
+  or wait for your limit to reset. Resets in 4h46m34s."，同样结束本轮（0.1.253 起，plugins#2371，
+  yowynn 报告）。窗口长度可能变，所以按 "⚠ N-hour … usage limit reached" 这个形状认，而且必须
+  单独成行、后面没有别的内容；模型自己的话里提到 usage limit 不算。
   结尾是 "⚠ Our servers are experiencing high traffic right now …"（Google 这个模型暂时没有
   余量，agy 的重试也都碰上了 503）时，按 `overloaded_error`（非流式为 HTTP 503）结束本轮，
   不让账号歇着，magpie 会再试或改问别处。（由 ifccod 发现并移植自他的补丁。）

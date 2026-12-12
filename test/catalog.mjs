@@ -896,6 +896,7 @@ test("服务端换了开放的型号，下一个请求的会话一说目录就�
     assert.equal(parsed.error, null, JSON.stringify(parsed.error))
     const after = await kit.models()
     for (const id of ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5", "claude-sonnet-5-5"]) assert.ok(after[id], `会话说了以后应列出 ${id}`)
+    assert.deepEqual(JSON.parse(JSON.stringify(after["gemini-4-neon"]?.limit ?? null)), { context: 524288, output: 65536 })
     assert.equal(after["claude-sonnet-4-6"], undefined, "不应再列出已不开放的型号")
     assert.equal(after["claude-opus-4-6-thinking"], undefined, "不应再列出已不开放的型号")
     assert.equal(after["gemini-3.1-flash-image"]?.capabilities?.output?.text, false, "图片模型仍不应是聊天型号")
@@ -953,8 +954,9 @@ test("#1064 慢 agy：第一次 models() 给静态目录，后台列完只列 Ge
 // after a restart too (the saved catalog). plugins#2210 (TODD257): Ultra 5x
 // is g1-ultra-lite-tier, named "Google AI Ultra" (the reporter's literal
 // _meta), which had no plan. A tier TIER_PLANS doesn't list has the name
-// agy acp gives it; a listed one keeps the table's, whatever its name; a
-// tier with no name has none.
+// agy acp gives it; a listed one keeps the table's, unless agy's name is that
+// plan followed by a suffix ("Google AI Pro · Trial", Jio's free Pro, same
+// g1-pro-tier as a paid one), which it keeps; a tier with no name has none.
 test("the usage reading names the plan of the tier agy acp named for the account, after a restart too", { timeout: 60_000 }, async () => {
   const keyring = email => "go-keyring-base64:" + Buffer.from(JSON.stringify({
     token: { access_token: "ya29." + email, refresh_token: "1//r", expiry: "0001-01-01T00:00:00Z" },
@@ -966,6 +968,10 @@ test("the usage reading names the plan of the tier agy acp named for the account
       ["g1-ultra-tier", "Google AI Ultra", "Google AI Ultra"],
       ["g1-ultra-lite-tier", "Google AI Ultra", "Google AI Ultra"],
       ["g1-pro-tier", "Gemini Code Assist in Google One AI Pro", "Google AI Pro"],
+      ["g1-pro-tier", "Google AI Pro", "Google AI Pro"],
+      ["g1-pro-tier", "Google AI Pro · Trial", "Google AI Pro · Trial"],
+      ["g1-pro-tier", "Google AI Professional", "Google AI Pro"],
+      ["g1-ultra-tier", "Google AI Ultra · Trial", "Google AI Ultra · Trial"],
       ["g1-someday-tier", "  Google AI\nSomeday ", "Google AI Someday"],
       ["g1-nameless-tier", "", undefined],
     ]) {
@@ -1346,7 +1352,7 @@ test("Gemini 4 Carbon（Ultra）：会话开放就列出，limit 是 Antigravity
   })
 })
 
-test("Gemini 4 Neon：会话开放就列出，limit 是 1M/65536 且保留四档 effort", async () => {
+test("Gemini 4 Neon：会话开放就列出，limit 是 512K/65536 且保留四档 effort", async () => {
   const neonRows = [
     ["gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"],
     ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
@@ -1362,7 +1368,7 @@ test("Gemini 4 Neon：会话开放就列出，limit 是 1M/65536 且保留四档
     await settle(kit)
     const after = await kit.models()
     assert.ok(after["gemini-4-neon"], "Neon 应列出")
-    assert.deepEqual(JSON.parse(JSON.stringify(after["gemini-4-neon"].limit)), { context: 1048576, output: 65536 })
+    assert.deepEqual(JSON.parse(JSON.stringify(after["gemini-4-neon"].limit)), { context: 524288, output: 65536 })
     assert.deepEqual(Object.keys(after["gemini-4-neon"].variants ?? {}).sort(), ["high", "low", "medium", "xhigh"])
   })
 })
