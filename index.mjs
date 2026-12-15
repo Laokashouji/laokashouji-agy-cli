@@ -13,7 +13,7 @@ import { catalogRows, isOrchestrator, storeCatalogRows } from "./model-ids.mjs"
 import { OUT_OF_REACH, anotherAccount, anotherSignIn, backgroundBlocked, cannotSignIn, forgetStoredSignIn, heldByAnother, homeForOwn, isKeptId, keepOwn, keptFor, keptOthers, notHeldError, ownerUnknown, renewalStalled, signedInEmail, storedEmail, storedSignIn, storedSignInNow, unknownOwnerError, whoOf } from "./signin.mjs"
 import { sanitizePatternFields } from "./re2-pattern.mjs"
 import { startLogin } from "./login.mjs"
-import { accountsDir, currentHome, dropHome, homeIdOfAuth, homeOf, inAccount, newHome, tokenFile } from "./account.mjs"
+import { accountsDir, currentHome, dropHome, homeIdOfAuth, homeOf, inAccount, newHome, stateDir, tokenFile } from "./account.mjs"
 import { IMPORT_FROM, importedAccounts, tokenFileText } from "./import.mjs"
 import { AGY_MANUAL, freshenAgy, installAgy, keepAgyCurrent, outdatedAgy, pickAgy } from "./install.mjs"
 import { documentRefusal, documentText } from "./documents.mjs"
@@ -591,7 +591,7 @@ export function bridgeGeminiDir(env = process.env) {
   if (/^(?:default|0|false|off|no|disabled)$/i.test(named)) return null
   if (named) return path.resolve(named)
   const base = env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state")
-  return path.join(base, "magpie-agy-bridge", "agy-home")
+  return path.join(stateDir(base), "agy-home")
 }
 
 // geminiDirArgs gives agy the bridge's own folder when its acp lists
@@ -1295,7 +1295,7 @@ async function askOffer(agyPath) {
     const own = await geminiDirArgs(agyPath)
     await quietSummaries(own.quiet)
     const args = ["acp", ...await noDefaultCustomizationsArgs(agyPath), ...await telemetryArgs(agyPath), ...own.args]
-    workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "magpie-agy-models-"))
+    workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "agy-models-"))
     child = spawnAgy(agyPath, args, { cwd: workspace, stdio: ["pipe", "pipe", "pipe"], windowsHide: true })
     child.on("error", () => conn?.close(new Error("agy acp failed to start")))
     child.on("close", () => conn?.close(new Error("agy acp exited")))
@@ -1549,7 +1549,7 @@ async function searchAsAccount(query, count, email, abort) {
   let timer
   let stop = () => {}
   try {
-    workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "magpie-agy-search-"))
+    workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "agy-search-"))
     const hookEnv = await writeDefaultAgentFiles(workspace, { ...SEARCH_AGENT_FILES, geminiDir: path.dirname(agyDir) })
     // agy's log says why it can't sign in: a renewal that never reached
     // Google is no refusal (plugins#2306)
@@ -2221,6 +2221,39 @@ function configModelSelection(options, model, selection) {
   }
 }
 
+// A session that answered session/new or session/resume without any selectable
+// model catalog (no offered models, and either no currentModelId at all or an
+// explicit empty/model-less configOptions or empty availableModels). A healthy
+// session that merely omits the requested model still offers other models, and
+// older fake sessions that omit catalog fields still report currentModelId.
+function isCatalogDegraded(session, configOptions, offeredHere) {
+  if (Array.isArray(offeredHere) && offeredHere.length > 0) return false
+  if (!session?.models?.currentModelId) return true
+  if (Array.isArray(session?.configOptions)) {
+    const config = configSelect(configOptions, "model")
+    if (!config || selectValues(config.options).length === 0) return true
+  }
+  if (Array.isArray(session?.models?.availableModels) && session.models.availableModels.length === 0) return true
+  return false
+}
+
+function isUnknownModelError(error) {
+  return /\bunknown model id\b/i.test(String(error?.acpError?.message ?? error?.message ?? ""))
+}
+
+// The session came back without a model catalog and rejected session/set_model
+// as Unknown model ID. The caller closes the process; 502 is retryable, where
+// 400 is not (plugins#1360).
+function degradedSessionError(model) {
+  const error = new Error(
+    `agy bridge: agy opened this session without a model catalog, so ${model} was not selected; the session was closed, send the request again`
+  )
+  error.statusCode = 502
+  error.httpStatus = 502
+  error.code = "degraded_session"
+  return error
+}
+
 class BusyError extends Error {
   constructor(message) {
     super(message)
@@ -2494,7 +2527,8 @@ async function ensureShimDir() {
   return shimDirPromise
 }
 
-const SHIM_DIR_PREFIX = "magpie-agy-bridge-bin-"
+const SHIM_DIR_PREFIX = "agy-bridge-bin-"
+const OLD_SHIM_DIR_PREFIX = "magpie-agy-bridge-bin-"
 
 // Where a shim dir is made, in order: the temp folder, then the plugin's own
 // data folder (where it installs agy, so agy runs from there) and its state
@@ -2506,7 +2540,7 @@ function shimParents() {
   return [...new Set([
     os.tmpdir(),
     path.dirname(ownAgyPath(process.env, home)),
-    path.join(state, "magpie-agy-bridge"),
+    stateDir(state),
   ])]
 }
 
@@ -2551,7 +2585,9 @@ async function makeShimDir() {
 async function sweepShimDirs(parent) {
   const names = await fs.promises.readdir(parent).catch(() => [])
   for (const name of names) {
-    const pid = Number(name.startsWith(SHIM_DIR_PREFIX) && /^(\d+)-/.exec(name.slice(SHIM_DIR_PREFIX.length))?.[1])
+    const prefix = name.startsWith(SHIM_DIR_PREFIX) ? SHIM_DIR_PREFIX
+      : name.startsWith(OLD_SHIM_DIR_PREFIX) ? OLD_SHIM_DIR_PREFIX : ""
+    const pid = Number(prefix && /^(\d+)-/.exec(name.slice(prefix.length))?.[1])
     if (!pid || pid === process.pid || processExists(pid)) continue
     await fs.promises.rm(path.join(parent, name), { recursive: true, force: true }).catch(() => {})
   }
@@ -2692,8 +2728,10 @@ function noteShimDir(dir) {
 // (see windowsNcBuild). It is named for the runtime and the server's source, so
 // every session and every later host reuses it. One no host has started for a
 // week is swept. null when the runtime can't build it.
-const WINDOWS_NC_PREFIX = "magpie-agy-bridge-nc-"
-const WINDOWS_NC_BUILD_PREFIX = "magpie-agy-bridge-ncbuild-"
+const WINDOWS_NC_PREFIX = "agy-bridge-nc-"
+const WINDOWS_NC_BUILD_PREFIX = "agy-bridge-ncbuild-"
+const OLD_WINDOWS_NC_PREFIX = "magpie-agy-bridge-nc-"
+const OLD_WINDOWS_NC_BUILD_PREFIX = "magpie-agy-bridge-ncbuild-"
 const WINDOWS_NC_BUILD_TIMEOUT_MS = 120_000
 const NC_BUILD_RETRY_MS = 5 * 60 * 1000
 // Why the last nc.exe build didn't give one, "" when it did; it is named in
@@ -2789,8 +2827,10 @@ async function windowsNcDir() {
 async function sweepWindowsNcDirs(tmp, keep, runtimeKey = "") {
   const now = Date.now()
   for (const name of await fs.promises.readdir(tmp)) {
-    const shared = name.startsWith(WINDOWS_NC_PREFIX) && /^[0-9a-f]{16}$/.test(name.slice(WINDOWS_NC_PREFIX.length))
-    const build = name.startsWith(WINDOWS_NC_BUILD_PREFIX)
+    const ncPrefix = name.startsWith(WINDOWS_NC_PREFIX) ? WINDOWS_NC_PREFIX
+      : name.startsWith(OLD_WINDOWS_NC_PREFIX) ? OLD_WINDOWS_NC_PREFIX : ""
+    const shared = !!ncPrefix && /^[0-9a-f]{16}$/.test(name.slice(ncPrefix.length))
+    const build = name.startsWith(WINDOWS_NC_BUILD_PREFIX) || name.startsWith(OLD_WINDOWS_NC_BUILD_PREFIX)
     if (name === keep || (!shared && !build)) continue
     const file = path.join(tmp, name)
     try {
@@ -3153,6 +3193,8 @@ class Turn {
     this.emittedOutputTokens = tokenCount(this.emittedOutputTokens + usage.output_tokens)
     if (!final) this.toolResponseCount++
     const total = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens
+    // what the client now reads as this session's context (foldOverfull)
+    if (total > 0) this.proc.toldWindow = total
     const estimate = this.stepInputEstimates[step.estimateIndex] || step.inputEstimate
     // A response sharing an earlier generation reports that generation's
     // window as read, not a prompt of its own: it teaches neither the
@@ -3695,6 +3737,8 @@ class Proc {
     // Unset until recordPromptUsage or a final calibrated response teaches
     // it, including a recorded 0. Distinct from a calibrated miss.
     this.lastCacheRatio = undefined
+    // The session's latest window as the client was told it (foldOverfull)
+    this.toldWindow = undefined
     this.omittedHistoryTokens = 0
     // agy's window as a measured response last reported it, with that
     // response's local estimate: { tokens, estimate }.
@@ -3711,6 +3755,7 @@ class Proc {
     // AGY_BRIDGE_OWED_CARRY=0 neither is booked, only logged
     this.endedTurns = []
     this.configOptions = []
+    this.catalogDegraded = false
     this.configMethodUnsupported = false
     this.currentSelectionKey = null
     this.instructionsInSession = false
@@ -3822,6 +3867,8 @@ class Proc {
     this.sessionId = null
     this.currentModel = null
     this.configOptions = []
+    this.offeredHere = null
+    this.catalogDegraded = false
     this.currentSelectionKey = null
     this.instructionsInSession = false
     this.resumed = false
@@ -3836,6 +3883,12 @@ class Proc {
     this.contextAnchor = null
     this.keptCompactionContext = null
     this.compactedContinuation = false
+    this.toldWindow = undefined
+    // agy's store is the session's (sessionDbPath): a generation an
+    // earlier conversation left unread lands in its own session's store,
+    // never the new one's, so its distrust (settleUsage) ends with it.
+    // Kept, it left every later conversation on this agy estimated
+    // (saiswj, plugins#1917).
     this.stepUsageTrusted = true
     this.stepUsageMeasured = false
     this.stepUsageMissTurns = 0
@@ -3884,7 +3937,7 @@ class Proc {
       }
     }
     if (!this.workspace) {
-      this.workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "magpie-agy-bridge-"))
+      this.workspace = await fs.promises.mkdtemp(path.join(os.tmpdir(), "agy-bridge-"))
       fs.writeFileSync(path.join(this.workspace, WORKSPACE_OWNER_FILE), this.workspaceOwner, { mode: 0o600 })
     }
     // Opt-in: AGY_BRIDGE_ALLOW_AGY_TOOLS=1 hands every session/request_permission
@@ -3926,17 +3979,12 @@ class Proc {
         : home ? path.join(home, ".gemini", "antigravity-cli", "conversations")
           : null
     try {
-      const childEnv = { ...process.env }
-      const inheritedPath = process.env.PATH || childEnv.Path || ""
-      for (const key of Object.keys(childEnv)) {
-        if (/^path$/i.test(key) && key !== "PATH") delete childEnv[key]
-      }
+      const inheritedPath = Object.entries(process.env).find(([key]) => /^path$/i.test(key))?.[1] || ""
       this.child = spawnAgy(this.agyPath, args, {
         cwd: this.workspace,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         env: {
-          ...childEnv,
           ...hookEnv,
           PATH: bin + path.delimiter + inheritedPath,
           AGY_BRIDGE_CONTROL_PORT: String(port),
@@ -4094,6 +4142,7 @@ class Proc {
     // never asked apart from a turn but at a sign-in or the user's refresh
     const tier = session?._meta?.antigravity?.tier
     this.offeredHere = offeredModelsOf(this.configOptions, session?.models).map(model => model.id)
+    this.catalogDegraded = isCatalogDegraded(session, this.configOptions, this.offeredHere)
     inAccount(this.home, () => noteOfferedModels(this.configOptions, session?.models, typeof tier?.id === "string" && tier.id ? { tier: tier.id, tierName: tier.name } : {}))
     const configured = Date.now()
     if (this.model) await this.#setModel(this.model, this.selection, this.resumed)
@@ -4229,6 +4278,12 @@ class Proc {
       // model at all, so every model is "unknown". That is the account.
       const refused = await refusalNow(this.agyPath).catch(() => "")
       if (refused) throw refusedError(refused)
+      // A degraded session came back without a model catalog and rejected
+      // set_model with "Unknown model ID" (plugins#1360). Close it and answer
+      // a retryable 502 instead of blaming the account with 400.
+      if (this.catalogDegraded && !this.configMethodUnsupported && isUnknownModelError(error)) {
+        throw degradedSessionError(model)
+      }
       const wrapped = new Error(`agy bridge: model ${model} is unavailable to this agy account: ${error.message}`)
       wrapped.statusCode = 400
       throw wrapped
@@ -4371,6 +4426,11 @@ class Proc {
     if (params?.sessionId !== this.sessionId) return
     if (params.update?.sessionUpdate === "config_option_update" && Array.isArray(params.update.configOptions)) {
       this.configOptions = params.update.configOptions
+      const updated = offeredModelsOf(this.configOptions, undefined).map(model => model.id)
+      if (updated.length) {
+        this.offeredHere = updated
+        this.catalogDegraded = false
+      }
       this.currentSelectionKey = null
       inAccount(this.home, () => noteOfferedModels(this.configOptions, undefined, { update: true }))
       this.turn?.logWatch?.onUpdate()
@@ -4584,6 +4644,23 @@ class Proc {
     if (sameHistory(prefix, messages)) return true
     if (this.siblingHistories.length && this.siblingHistories.includes(historyDigest(messages))) return false
     return sameHistoryUpToMasking(prefix, messages)
+  }
+
+  // The window this session last reported to the client (or agy measured),
+  // and the most a session kept through a client's fold may hold: half the
+  // model's input room (its window less its output). A client folds for
+  // room, and folds at 75-95% of the window (shinnamu's at 85%); under half,
+  // a kept session leaves it at least half the room, while one over half is
+  // back in its folding range within a few turns, or at once: their Gemini 4
+  // Neon session reported 446,643 of 524,288 after every fold (plugins#2490).
+  // null when the session is under it, or either number is unknown.
+  foldOverfull() {
+    const window = Math.max(tokenCount(this.toldWindow), tokenCount(this.contextAnchor?.tokens))
+    const limits = [this.model, this.selection?.model]
+      .map((id) => (id ? modelLimits(String(id)) : undefined)).find(Boolean)
+    if (!window || !limits) return null
+    const limit = Math.floor((limits.context - limits.output) / 2)
+    return window > limit ? { window, limit } : null
   }
 
   // Clients such as Claude Code normalize tool_use inputs when recording an
@@ -5685,7 +5762,8 @@ class Proc {
 // starts the tool gate there (keepWorkspace). A folder is now removed only
 // by the agy that claimed it last, checked and moved aside under the state
 // file's lock, which a claim holds too.
-const WORKSPACE_OWNER_FILE = ".magpie-agy-owner"
+const WORKSPACE_OWNER_FILE = ".agy-bridge-owner"
+const OLD_WORKSPACE_OWNER_FILE = ".magpie-agy-owner"
 
 async function claimWorkspace(workspace, owner) {
   for (let attempt = 0; attempt < 4; attempt++) {
@@ -5721,7 +5799,15 @@ function takeWorkspaceLocked(workspace, owner) {
   try {
     held = fs.readFileSync(path.join(workspace, WORKSPACE_OWNER_FILE), "utf8")
   } catch (error) {
-    return error?.code === "ENOENT" && !fs.existsSync(workspace) ? {} : { kept: true }
+    if (error?.code === "ENOENT") {
+      try {
+        held = fs.readFileSync(path.join(workspace, OLD_WORKSPACE_OWNER_FILE), "utf8")
+      } catch (oldError) {
+        return oldError?.code === "ENOENT" && !fs.existsSync(workspace) ? {} : { kept: true }
+      }
+    } else {
+      return { kept: true }
+    }
   }
   if (!owner || held !== owner) return { kept: true }
   const aside = `${workspace}.gone-${randomUUID().slice(0, 8)}`
@@ -6047,7 +6133,7 @@ function digest(value) {
 function sessionStateFile() {
   if (process.env.AGY_BRIDGE_STATE_FILE) return process.env.AGY_BRIDGE_STATE_FILE
   const base = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state")
-  return path.join(base, "magpie-agy-bridge", "sessions.json")
+  return path.join(stateDir(base), "sessions.json")
 }
 
 // The sessions the bridge opens are written down (history-gc.mjs) so that
@@ -6487,7 +6573,7 @@ function resumeWorkspace(workspace) {
   if (typeof workspace !== "string" || !path.isAbsolute(workspace)) return null
   const resolved = path.resolve(workspace)
   if (path.dirname(resolved) !== path.resolve(os.tmpdir())) return null
-  return /^magpie-agy-bridge-[A-Za-z0-9]{6}$/.test(path.basename(resolved)) ? resolved : null
+  return /^agy-bridge-[A-Za-z0-9]{6}$/.test(path.basename(resolved)) ? resolved : null
 }
 
 // A rebase entry (parkRebase) is the request's that left the session: the
@@ -6899,7 +6985,8 @@ function matchesHistoryMessages(proc, expected, messages) {
   // saw. agy still holds those messages whole, so the session holds as long
   // as everything after the client's summary is what the session has
   // (plugins#1401: each fold dropped the session and replayed ~10 KB).
-  return compactedEarlierHistory(expected, messages)
+  // A large window would make the client fold again on its next turn (#2490).
+  return compactedEarlierHistory(expected, messages) && !proc.foldOverfull()
 }
 
 
@@ -7041,6 +7128,7 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
   }
   let why = (forceNew || opts.unmatchedToolResults) && opts.dropReason ? opts.dropReason : "no_live"
   let historyDiff
+  let foldFull
   let key = convKey
   let siblings = null
   if (existing && !existing.dead && existing.turn && isFreshConversation && !forceNew &&
@@ -7140,6 +7228,8 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
       // where the history first differs from the session's, with no text,
       // as drop_live logs it (yetone/magpie#7223)
       if (why === "history") historyDiff = firstHistoryDiff(existing.expectedMessages, matchedHistory)
+      // a client's fold the session was too full to keep (plugins#2490)
+      if (why === "history") foldFull = foldedOverfull(existing, matchedHistory)
       // A client's rewrite replaces history. A rebase would keep the dropped
       // text in agy. Start over in this process only at an idle, compatible
       // boundary, where nothing of the old session is still owed.
@@ -7242,6 +7332,7 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
     ...resume?.step ? { step: true } : {},
     ...resume?.rebase ? { rebase: resume.expectedMessages.length } : {},
     ...historyDiff !== undefined ? { first_diff: historyDiff } : {},
+    ...foldFull ? { fold_full: foldFull } : {},
     ...sessionMcpRetries ? { session_mcp_retries: sessionMcpRetries } : {},
     ...proc.phases,
   })
@@ -7834,6 +7925,13 @@ function compactedEarlierHistory(expected, actual) {
   if (sameHistory(mine, tail)) return true
   return sameToolUseIdentities(mine, tail) &&
     sameHistory(stripToolUseInputs(mine), stripToolUseInputs(tail))
+}
+
+// The window and limit of a session `actual` folds that was too full to keep
+// through the fold (foldOverfull), for the log rows; null otherwise.
+function foldedOverfull(proc, actual) {
+  if (!compactedEarlierHistory(proc.expectedMessages, actual)) return null
+  return proc.foldOverfull()
 }
 
 // Two runs of messages that are the same history: exactly, but for masking,
@@ -14185,6 +14283,9 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
                       // where the history the client sent first differs from
                       // the session's, with no text (yetone/magpie#7223)
                       first_diff: historyMatches ? null : firstHistoryDiff(proc.expectedMessages, trailingMessages(body).history),
+                      // a client's fold the session was too full to keep:
+                      // its window and the most kept (plugins#2490)
+                      fold_full: historyMatches ? null : foldedOverfull(proc, trailingMessages(body).history),
                     })
                     acquireOpts.dropReason = dropReason
                     // the same session, resumed at the rows it shares with
@@ -14511,4 +14612,3 @@ process.once("exit", reapOnExit)
 
 export { sanitizeInputSchema }
 export default { id: PROVIDER_ID, server: AntigravityBridgePlugin }
-

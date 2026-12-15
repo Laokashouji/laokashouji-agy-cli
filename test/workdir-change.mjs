@@ -48,7 +48,7 @@ function dirHeaders(dir) {
   return { headers: { "x-magpie-work-dir": encodeURIComponent(dir) } }
 }
 
-function assertSessionDirectory(kit, spawnIndex, workDir, stateFile = path.join(kit.tmp, "state", "magpie-agy-bridge", "sessions.json")) {
+function assertSessionDirectory(kit, spawnIndex, workDir, stateFile = path.join(kit.tmp, "state", "agy-bridge", "sessions.json")) {
   const spawn = kit.acpSpawns[spawnIndex]
   assert.ok(!spawn.args.includes("--add-dir"))
   assert.notEqual(spawn.cwd, workDir)
