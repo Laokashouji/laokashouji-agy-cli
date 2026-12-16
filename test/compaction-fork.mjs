@@ -88,12 +88,12 @@ function compactedOpening(summary) {
   return `${OPENING}\n\nSummary:\n${summary.replace(/\n\n+/g, "\n")}\n\nIf you need specific details from before compaction, read the full transcript.`
 }
 
-async function compactThenContinue(kit, prompts, opening, rounds = 1) {
+async function compactThenContinue(kit, prompts, opening, rounds = 1, usage) {
   kit.defaultPrompt = async (agent) => {
     const text = (agent.prompt || []).map((p) => p.text || "").join("")
     prompts.push({ session: agent.sessionId, text })
     await agent.text(text.includes("Your task is to create") ? `<analysis>notes</analysis>\n<summary>\n${SUMMARY}\n</summary>` : "noted")
-    return { stopReason: "end_turn" }
+    return { stopReason: "end_turn", usage }
   }
   let messages = []
   for (const part of ["part 1 code A", "part 2 code B", "part 3 code C"]) {
@@ -119,12 +119,12 @@ function contentOf(message) {
   return typeof message.content === "string" ? message.content : message.content.map((block) => block.text || "").join("")
 }
 
-async function withCompaction(opening, rounds) {
+async function withCompaction(opening, rounds, usage) {
   const stderr = captureStderr()
   const kit = await createBridgeKit({})
   const prompts = []
   try {
-    await compactThenContinue(kit, prompts, opening, rounds)
+    await compactThenContinue(kit, prompts, opening, rounds, usage)
     return { prompts, opened: stderr.lines.filter((row) => row.action === "session_new"), events: stderr.lines }
   } finally {
     await kit.dispose()
@@ -153,6 +153,17 @@ test("a second compaction before agy compacted its own window starts a new sessi
   const { opened, events } = await withCompaction(compactedOpening(SUMMARY), 2)
   assert.equal(events.filter((row) => row.reason === "compacted_opening").length, 1, JSON.stringify(events))
   assert.equal(opened.length, 2, JSON.stringify(opened))
+})
+
+test("Claude Code keeps its own summary once even with a large measured window", async () => {
+  const usage = { inputTokens: 50_000, cachedReadTokens: 650_000, outputTokens: 100 }
+  const { opened, prompts, events } = await withCompaction(compactedOpening(SUMMARY), 2, usage)
+  assert.equal(events.filter((row) => row.reason === "compacted_opening").length, 1)
+  assert.equal(opened.length, 2)
+  const continuations = prompts.filter((prompt) => prompt.text.includes(OPENING))
+  assert.equal(continuations.length, 2)
+  assert.equal(continuations[0].session, prompts[0].session)
+  assert.notEqual(continuations[1].session, prompts[0].session)
 })
 
 test("a compacted conversation continues under the requesting account", async () => {

@@ -35,6 +35,7 @@ for (const [name, mocks] of [
   ["dropped-step.mjs", false],
   ["rebase-resume.mjs", false],
   ["repeat-batch.mjs", false],
+  ["compaction-loop.mjs", false],
   ["unmatched-results.mjs", false],
   ["conversation-key.mjs", false],
   ["history-rewrite.mjs", false],
@@ -81,6 +82,7 @@ for (const [name, mocks] of [
   ["history-gc.mjs", false],
   ["shim-noexec.mjs", false],
   ["owed-usage.mjs", false],
+  ["unified.mjs", false],
 ]) {
   test(`test/${name}`, () => {
     // bun's 5s default per test is a fixed wait these process-spawning tests
