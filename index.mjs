@@ -154,6 +154,17 @@ const SESSION_MCP_FAILED = "Failed to preload the session's MCP servers"
 const SESSION_MCP_MS = positiveTimeout(process.env.AGY_BRIDGE_SESSION_MCP_MS, 6_000)
 const SESSION_MCP_POLL_MS = 50
 const SESSION_MCP_RETRIES = 2
+// agy 1.6 starts the ide-tools MCP server once, when a process's first
+// session/new boots its backend ("launcher.go:332] Preloading the ide-tools
+// MCP server on port N"), gives it 15s, and on a miss says
+// "launcher.go:337] Failed to preload the ide-tools MCP server: context
+// deadline exceeded" and closes it: measured with agy 1.6.1 and a server
+// whose initialize answer was held back 60s, it never started it again.
+// That agy lists no client tool after it, so a session waiting for them
+// stops at the line instead of the rest of TOOL_LIST_WAIT_MS, and opens
+// again in a new agy, as for SESSION_MCP_FAILED (GoldenLoaf12h on X).
+const IDE_TOOLS_PRELOAD = "Preloading the ide-tools MCP server"
+const IDE_TOOLS_FAILED = "Failed to preload the ide-tools MCP server"
 const STDERR_TAIL = 32 * 1024
 const CONTROL_LINE_LIMIT = 16 * 1024 * 1024
 const ACP_LINE_LIMIT = 64 * 1024 * 1024
@@ -164,6 +175,11 @@ const PING_INTERVAL_MS = 15_000
 // agy commits a model call to its conversation store just after the call ends.
 const STEP_USAGE_WAIT_MS = 1_000
 const STEP_USAGE_SAME_GEN_WAIT_MS = 75
+// The live window under which a client's fold keeps the session whatever the
+// fold left (foldShrunk): a session this small costs little to keep, and a
+// client with a window of 128k or more compacts above it (Pi at 128k, from
+// 111,616: its reserveTokens is 16,384).
+const FOLD_SHRUNK_FLOOR = 65_536
 const STEP_USAGE_POLL_MS = 25
 // agy reports an upstream failure as an ordinary message chunk followed by end_turn.
 // 1.5.8 words a connection that failed every retry, and a spent credit
@@ -251,10 +267,99 @@ function limitHead(line) {
     at = space + 1
   }
 }
+// agy 1.6.0's plan quota ending, as its binary words it ("You've reached
+// your %s quota limit. Resets %s.", the plan's name and the reset each
+// left out when agy has none): "⚠ You've reached your Google AI Ultra
+// quota limit. Resets 4:26 AM." (a reset later the same day) or "⚠ You've
+// reached your Google AI Pro quota limit. Resets Dec 20 at 4:34 AM."
+// (plugins#2730, agy-tui's QUOTA_NOTICE since 0.1.90). agy may write its
+// "Add AI credits:" or "Upgrade to AI Ultra:" link and an Error ID under
+// it (planTail). Like LIMIT_LINE it is matched by its shape, at the start
+// of a line of its own (planEnding).
+const PLAN_LINE = /^⚠ You(?:'ve| have) reached your (?:[A-Za-z0-9.+_-]+ ){0,6}(?:quota|usage) limit\b/i
+const PLAN_BANNER = /\bYou(?:'ve| have) reached your (?:[A-Za-z0-9.+_-]+ ){0,6}(?:quota|usage) limit\b/i
+// the longest start of one held while it streams: "⚠ You have reached your
+// ", six words of a plan's name and "usage limi"
+const PLAN_HOLD_MAX = 160
+const PLAN_STARTS = ["⚠ You've reached your ", "⚠ You have reached your "]
+const PLAN_WORDS = ["quota limit", "usage limit"]
+// What of that ending's start a line has so far: "full" once it reads
+// "⚠ You've reached your … quota limit", "partial" while the line is a
+// start of one, else null.
+function planHead(line) {
+  if (PLAN_LINE.test(line)) return "full"
+  if (line.includes("\n") || line.length > PLAN_HOLD_MAX) return null
+  const start = PLAN_STARTS.find((start) => line.toLowerCase().startsWith(start.toLowerCase()))
+  if (!start) return PLAN_STARTS.some((start) => start.toLowerCase().startsWith(line.toLowerCase())) ? "partial" : null
+  const rest = line.slice(start.length).toLowerCase()
+  for (let at = 0, words = 0; ; words++) {
+    if (PLAN_WORDS.some((end) => end.startsWith(rest.slice(at)))) return "partial"
+    const space = rest.indexOf(" ", at)
+    if (words === 6) return null
+    // a word of the plan's name still streaming ("Google AI Ult")
+    if (space < 0) return /^[a-z0-9.+_-]+$/.test(rest.slice(at)) ? "partial" : null
+    if (!/^[a-z0-9.+_-]+$/.test(rest.slice(at, space))) return null
+    at = space + 1
+  }
+}
+// What agy may write under its plan ending: the notice's links ("Add AI
+// credits: https://…", or the label and its link on two lines, as agy-tui
+// sees them drawn), an Error ID, and a reset agy put on a line of its own.
+// partial: the last line may be one still streaming.
+const PLAN_LABEL_LINE = /^[A-Z][A-Za-z0-9 ]{0,40}:$/
+const PLAN_RESET_LINE = /^Resets \S.*$/
+function planTail(rest, partial = false) {
+  const lines = rest.split("\n").map((line) => line.trim())
+  if (lines[0]) return false
+  const last = lines.length - 1
+  // whether lines[i] is still streaming, so may be a start of what it will be
+  const open = (i) => partial && i === last && !rest.endsWith("\n")
+  // a link on a line of its own, under its label
+  const url = (i) => /^https:\/\/\S+$/.test(lines[i] ?? "") || (open(i) && ("https://".startsWith(lines[i]) || /^https:\/\/\S*$/.test(lines[i])))
+  return lines.every((line, i) => !line || NOTICE_LINK_LINE.test(line) || NOTICE_ID_LINE.test(line) ||
+    (i === 1 && PLAN_RESET_LINE.test(line)) ||
+    (PLAN_LABEL_LINE.test(line) && (open(i) || (i < last && url(i + 1)))) ||
+    (i > 0 && PLAN_LABEL_LINE.test(lines[i - 1]) && url(i)) ||
+    (open(i) && NOTICE_LINK_START.test(line)))
+}
+// planNotice is a plan ending's words without "⚠ ", its links and Error
+// ID: the banner, and its reset when agy wrote that on the next line.
+function planNotice(ending) {
+  const lines = ending.trim().split("\n").map((line) => line.trim())
+  const words = [lines[0].replace(/^⚠ /, "")]
+  if (PLAN_RESET_LINE.test(lines[1] ?? "")) words.push(lines[1])
+  return words.join(" ")
+}
 const quotaReached = (detail) =>
-  /\b(?:(?:individual|third-party) quota|\d+-(?:hour|day|week|month) (?:[a-z-]+ ){0,3}usage limit) reached\b/i.test(detail || "")
+  /\b(?:(?:individual|third-party) quota|\d+-(?:hour|day|week|month) (?:[a-z-]+ ){0,3}usage limit) reached\b/i.test(detail || "") ||
+  PLAN_BANNER.test(detail || "")
 const QUOTA_DETAIL_RE = /QUOTA_EXHAUSTED|RESOURCE_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED|code 429\b/i
-const QUOTA_RESET_RE = /Resets in [0-9hms]+|Your quota will reset after [0-9hms]+/i
+// a reset agy's notices name: "Resets in 4h41m53s", Google's "Your quota
+// will reset after 2h7m3.5s", and agy 1.6.0's local clock time, "Resets
+// 4:26 AM.", "Resets Dec 20 at 4:34 AM.", "Resets tomorrow at 9:51 PM."
+const QUOTA_RESET_RE = /Resets in [0-9hms]+|Your quota will reset after [0-9hms]+|\bResets (?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d{1,2}(?:,\s*\d{4})? |today |tomorrow )?(?:at )?\d{1,2}:\d{2}(?:\s*[AP]M)?/i
+// thirdPartyWhy is why, with the words a magpie before 0.1.6659 rests one
+// model of a Google sign-in on (antigravityPoolQuota: "individual|third-
+// party quota reached") named after it when the notice doesn't say them,
+// as agy-tui's thirdPartyWhy does (plugins#2678, #2728). magpie from
+// 0.1.6659 rests the model on "Antigravity quota reached:" alone; an older
+// one rested the whole sign-in, so Gemini waited out a Claude reset.
+// - agy's "5-hour third-party usage limit reached. Switch to Gemini
+//   models…" is the Claude and GPT pool: "(third-party quota reached)".
+// - agy 1.6.0's plan banner is drawn for either pool (sinsoul saw it with
+//   only the Claude pool spent, plugins#2728) and names none: "(individual
+//   quota reached)", the model's own pool.
+// The words are added, never swapped in for "Antigravity quota reached:",
+// which a relay's magpie reads (agyBridgeQuota). Gemini's "Individual
+// quota reached" and "Third-party quota reached" are left as they are.
+function thirdPartyWhy(why, notice) {
+  if (/\bthird-party quota reached\b/i.test(why)) return why
+  const text = `${why}\n${notice ?? ""}`
+  const pool = /\b5-hour third-party usage limit\b/i.test(text) || /\bthird-party quota\b/i.test(text) || /\bswitch to gemini models\b/i.test(text)
+  if (!pool && PLAN_BANNER.test(text) && !/\bindividual quota reached\b/i.test(text)) return `${why} (individual quota reached)`
+  if (!pool || (/\bindividual quota reached\b/i.test(text) && !/\bthird-party\b/i.test(text))) return why
+  return `${why} (third-party quota reached)`
+}
 // Google's content safety refusal of a model call, as agy logs it
 // ("agent executor error: generating and executing: A response attempt was
 // blocked by content safety filters: …", plugins#2097)
@@ -389,7 +494,7 @@ const LINE_CORES = [...AGENT_ERROR_CORES, BUSY_CORE, ...AUTH_CORES, ATTEMPT_CORE
 const HOLD_MAX = Math.max(
   ...AGENT_ERROR_MARKERS.map((marker) => marker.length), CAP_MARKER.length, CAP_TAIL_CORE.length,
   ...QUOTA_MARKERS.map((marker) => marker.length), BUSY_MARKER.length, ...AUTH_MARKERS.map((marker) => marker.length),
-  LIMIT_HOLD_MAX + 1,
+  LIMIT_HOLD_MAX + 1, PLAN_HOLD_MAX + 1,
 ) - 1
 // AGY_BRIDGE_MINIMAL_AGENT=1 once ran a custom agent with
 // excludeDefaultComponents, which dropped agy's own prompt components. Every
@@ -1641,8 +1746,7 @@ async function searchAsAccount(query, count, email, abort) {
         // asks the next one, as it does a key. Only agy's notice, a line of
         // its own that starts with "⚠ " and ends the reply, is read: the
         // model's own answer about an error is not one
-        const last = said.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).at(-1)
-        const notice = last?.startsWith("⚠ ") ? last : null
+        const notice = endingNotice(said)
         const refused = how === "ended" && !output && notice ? classifyAgyFailure(notice) : null
         if (refused?.status === 401) throw await signInRefusal(refused.message)
         if (refused) throw new SearchStatusError(refused.status, refused.message, resetSeconds(notice))
@@ -1662,13 +1766,66 @@ async function searchAsAccount(query, count, email, abort) {
   }
 }
 
+const RESET_MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 }
+
 // resetSeconds is the time agy's quota notice says the quota is back
 // ("Resets in 1h18m40s", "Resets in 6d2h", Google's 429 "Your quota will
-// reset after 2h7m3.5s"), in whole seconds, as magpie reads a retryAfter
-function resetSeconds(notice) {
-  const m = /\b(?:Resets in|reset after) (?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)s)?/i.exec(notice || "")
-  const seconds = m ? Math.ceil((+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3] || 0) * 60 + (+m[4] || 0)) : 0
-  return seconds ? String(seconds) : undefined
+// reset after 2h7m3.5s"), in whole seconds, as magpie reads a retryAfter.
+// agy 1.6.0 says a local clock time instead: "Resets Dec 20 at 4:34 AM.",
+// "Resets tomorrow at 9:51 PM.", and a reset later the same day without
+// "at", "Resets 4:26 AM." (plugins#2730), read as agy-tui's resetSeconds
+// reads them: a time already past today is tomorrow's, a date already
+// past this year is next year's.
+export function resetSeconds(notice, now = Date.now()) {
+  const text = notice || ""
+  const m = /\b(?:Resets in|reset after) (?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)s)?/i.exec(text)
+  if (m && (m[1] || m[2] || m[3] || m[4])) {
+    return String(Math.ceil((+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3] || 0) * 60 + (+m[4] || 0)))
+  }
+  const abs = /\bResets (?:(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* (\d{1,2})(?:,\s*(\d{4}))? |(today|tomorrow) )?(?:at )?(\d{1,2}):(\d{2})(?:\s*(AM|PM))?/i.exec(text)
+  if (!abs) return undefined
+  let hour = Number(abs[5])
+  const minute = Number(abs[6])
+  const ampm = abs[7]?.toUpperCase()
+  if (ampm) {
+    if (hour < 1 || hour > 12) return undefined
+    if (ampm === "PM" && hour < 12) hour += 12
+    else if (ampm === "AM" && hour === 12) hour = 0
+  } else if (hour > 23) {
+    return undefined
+  }
+  if (minute > 59) return undefined
+  const cur = new Date(now)
+  let target
+  if (abs[1]) {
+    const month = RESET_MONTHS[abs[1].slice(0, 3).toLowerCase()]
+    const day = Number(abs[2])
+    const year = abs[3] ? Number(abs[3]) : cur.getFullYear()
+    target = new Date(year, month, day, hour, minute, 0, 0)
+    if (!abs[3] && target.getTime() <= now) target = new Date(year + 1, month, day, hour, minute, 0, 0)
+  } else {
+    const dayOffset = abs[4]?.toLowerCase() === "tomorrow" ? 1 : 0
+    target = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + dayOffset, hour, minute, 0, 0)
+    if (!abs[4] && target.getTime() <= now) target = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + 1, hour, minute, 0, 0)
+  }
+  const secs = Math.ceil((target.getTime() - now) / 1000)
+  return secs > 0 && secs <= 366 * 86400 ? String(secs) : undefined
+}
+
+// endingNotice is agy's notice that ends a reply, without its links and
+// Error ID: its last line, when that starts with "⚠ ", or agy 1.6.0's
+// plan ending with what agy writes under it (planTail, plugins#2730).
+// The model's own answer about an error is not one.
+function endingNotice(said) {
+  const lines = String(said ?? "").split(/\r?\n/).map((l) => l.trim())
+  const last = lines.filter(Boolean).at(-1)
+  if (last?.startsWith("⚠ ")) return last
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].startsWith("⚠ ")) continue
+    if (!PLAN_LINE.test(lines[i])) return null
+    return planTail("\n" + lines.slice(i + 1).join("\n")) ? planNotice(lines.slice(i).join("\n")) : null
+  }
+  return null
 }
 
 // withReset gives a rate limit the reset its notice names, if it names
@@ -2261,14 +2418,23 @@ class BusyError extends Error {
 // agy never listed the client's tools from the bridge's ide-tools MCP
 // server, so a turn would have the model see none of them, only agy's own
 // manage_task (plugins#1239). It names the cause where one is known.
-function toolsUnlistedError(count, diagnosis = "") {
+//
+// Unless nc.exe couldn't be built, which another agy can't mend, it is
+// tried again in a new agy (freshAgy): agy gave up on the server in its
+// own 15s (gaveUp, IDE_TOOLS_FAILED), or never listed within
+// TOOL_LIST_WAIT_MS, once, on a busy computer, and a new agy starts it
+// again (GoldenLoaf12h on X).
+function toolsUnlistedError(count, diagnosis = "", gaveUp = false) {
   const windows = process.platform === "win32" && shimDirOwned
   const why = windows
     ? `nc.exe, the program agy runs to reach them, could not be built (${ncBuildFailure || "unknown reason"}), and agy doesn't run the nc.cmd used instead`
-    : `the bridge's MCP server, which agy starts through this plugin's own \`nc\` shim (not a netcat installed on this computer), didn't answer within ${Math.round(TOOL_LIST_WAIT_MS / 1000)}s`
+    : gaveUp
+      ? `agy gave up on the bridge's MCP server, which it starts through this plugin's own \`nc\` shim (not a netcat installed on this computer), before it answered ("${IDE_TOOLS_FAILED}" in agy's log)`
+      : `the bridge's MCP server, which agy starts through this plugin's own \`nc\` shim (not a netcat installed on this computer), didn't answer within ${Math.round(TOOL_LIST_WAIT_MS / 1000)}s`
   const error = new Error(`agy bridge: agy never loaded the request's ${count} tool${count === 1 ? "" : "s"}: ${why}. The model would have seen none of them${diagnosis ? ` (${diagnosis})` : ""}`)
   error.statusCode = 502
   error.code = "tools_not_loaded"
+  error.freshAgy = !windows
   return error
 }
 
@@ -2307,6 +2473,7 @@ async function toolsUnlistedDiagnosis(proc) {
   const stderr = String(proc?.stderrTail || "").trim().replace(/\s+/g, " ").slice(-300)
   logSessionEvent(proc, "tools_not_loaded", {
     shim, runtime, server, control_listening: listening, moved, healed,
+    ...proc?.ideToolsFailed ? { ide_tools_failed: true } : {},
   }, "tools_not_loaded")
   return [
     `nc shim: ${shim}`,
@@ -2444,16 +2611,197 @@ function leaveOutUndecodable(parts) {
     : part)
 }
 
+// agy turns a session/prompt away whose images add up to more than it
+// takes inline: "Invalid prompt: prompt[21]: total inline media exceeds 30MB
+// limit" (GoldenLoaf12h on X, a long Codex conversation of screenshots). The
+// sum is of the decoded bytes, against 30 MiB: on agy 1.6.0, 30,402,988
+// decoded bytes in one prompt went and 32,001,208 were turned away, while
+// their base64 (40.5 and 42.7 MB) was over either reading of 30MB. It named
+// the image where the sum went over. A replay into a new session carried
+// every earlier screenshot of the conversation, so once over, each later
+// request was turned away the same.
+const MEDIA_MIB = 1024 * 1024
+// what agy takes, lowered to what a refusal names when that is less
+let promptMediaLimit = 30 * MEDIA_MIB
+// a prompt is kept to this share of it, room for an agy that counts a
+// little more than we do
+const PROMPT_MEDIA_SHARE = 0.8
+// Of the images before the newest message, a prompt carries the newest
+// few again, as agy-tui does (RECENT_MEDIA, RECENT_MEDIA_BYTES): each older
+// one is a line that says it was there.
+const EARLIER_IMAGES = 3
+const EARLIER_IMAGE_BYTES = 4 * MEDIA_MIB
+const EARLIER_IMAGE_NOTE = "[an earlier image, not attached again]"
+const MEDIA_OVER = /\btotal inline media exceeds (\d+)\s*MB limit\b/i
+
+// a prompt's last check before it goes: within the budget, earlier images
+// already chosen (beginTurn) or added since are not counted again
+const UNCAPPED_EARLIER = { recent: Infinity, recentBytes: Infinity }
+
+function promptMediaBudget() {
+  return Math.floor(promptMediaLimit * PROMPT_MEDIA_SHARE)
+}
+
+// decodedBytes is the size of base64 data once decoded, without decoding it
+function decodedBytes(data) {
+  if (typeof data !== "string") return 0
+  const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0
+  return Math.max(0, Math.floor(data.length * 3 / 4) - pad)
+}
+
+function mediaMB(bytes) {
+  return `${(bytes / MEDIA_MIB).toFixed(1)} MB`
+}
+
+// A Codex compaction's summary starts with this, Codex's own words
+// (codex-rs SUMMARY_PREFIX, and magpie's codexsummary.Prefix for the
+// compactions it answers)
+const COMPACTION_SUMMARY = "Another language model started to solve this problem and produced a summary of its thinking process."
+
+// isCompactionSummary is whether a user block or message's text is a Codex
+// compaction's summary
+function isCompactionSummary(value) {
+  const text = typeof value === "string" ? value : value?.type === "text" ? value.text : ""
+  return typeof text === "string" && text.trimStart().startsWith(COMPACTION_SUMMARY)
+}
+
+// turnImages is the images of the request's newest message (the user's, or
+// the tool results after the last answer), as data → how many times: they
+// always go, every one, where earlier images may be left out.
+//
+// After a Codex compaction the request has no answer at all: the user
+// messages Codex kept, with their images, then the summary, then the new
+// message, which magpie hands over as one user message. Only what comes
+// after the summary is the newest message's; what came before it is
+// earlier. Counting it all as this message's turned the next turn away
+// with 17 images of 32 MB (GoldenLoaf12h on X).
+function turnImages(body) {
+  const images = new Map()
+  const add = (data) => { if (typeof data === "string" && data) images.set(data, (images.get(data) ?? 0) + 1) }
+  for (const message of trailingMessages(body).messages) {
+    if (message?.role !== "user") continue
+    if (isCompactionSummary(message.content)) images.clear()
+    if (!Array.isArray(message.content)) continue
+    for (const block of message.content) {
+      if (isCompactionSummary(block)) images.clear()
+      else if (block?.type === "image") add(block.source?.data)
+      else if (block?.type === "tool_result" && Array.isArray(block.content)) {
+        for (const part of block.content) if (part?.type === "image") add(part.source?.data)
+      }
+    }
+  }
+  return images
+}
+
+// fitPromptMedia is parts with the images it can't carry as
+// EARLIER_IMAGE_NOTE. The newest message's images (current, from
+// turnImages) are all kept; of the others, from the newest back, at most
+// `recent` within `recentBytes`, and only while the prompt's images stay
+// within the budget; every one older than the first left out is left out
+// too, so a conversation never sees its images out of order.
+function fitPromptMedia(parts, current, { recent = EARLIER_IMAGES, recentBytes = EARLIER_IMAGE_BYTES, budget = promptMediaBudget() } = {}) {
+  if (!Array.isArray(parts) || !parts.some((part) => part?.type === "image")) return parts
+  const left = new Map(current ?? [])
+  const mine = new Set()
+  let total = 0
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i]
+    if (part?.type !== "image" || !left.get(part.data)) continue
+    left.set(part.data, left.get(part.data) - 1)
+    mine.add(i)
+    total += decodedBytes(part.data)
+  }
+  let kept = 0
+  let keptBytes = 0
+  let full = false
+  const out = parts.slice()
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i]
+    if (part?.type !== "image" || mine.has(i)) continue
+    const size = decodedBytes(part.data)
+    if (!full && kept < recent && keptBytes + size <= recentBytes && total + size <= budget) {
+      kept++
+      keptBytes += size
+      total += size
+      continue
+    }
+    full = true
+    out[i] = { type: "text", text: `\n${EARLIER_IMAGE_NOTE}\n` }
+  }
+  return full ? toPromptParts(out) : parts
+}
+
+// hasEarlierImage is whether parts carry an image fitPromptMedia could leave out
+function hasEarlierImage(parts, current) {
+  const left = new Map(current ?? [])
+  for (let i = (parts?.length ?? 0) - 1; i >= 0; i--) {
+    const part = parts[i]
+    if (part?.type !== "image") continue
+    if (left.get(part.data)) left.set(part.data, left.get(part.data) - 1)
+    else return true
+  }
+  return false
+}
+
+// TurnMediaTooLarge is the request refused before it went: the newest
+// message's own images are more than agy takes in one prompt, and none of
+// them is left out. It names the largest.
+class TurnMediaTooLarge extends Error {
+  constructor(sizes) {
+    const total = sizes.reduce((sum, size) => sum + size, 0)
+    const largest = sizes.indexOf(Math.max(...sizes))
+    super(`agy bridge: this message's images come to ${mediaMB(total)}, more than the ${mediaMB(promptMediaLimit)} agy takes ` +
+      `in one request, so it was not sent. The largest is image ${largest + 1} of ${sizes.length} (${mediaMB(sizes[largest])}). ` +
+      "Send it again with fewer or smaller images")
+    this.statusCode = 400
+    this.noRetry = true
+  }
+}
+
+// turnMediaSizes is the decoded size of each of the newest message's images
+// in parts, in order
+function turnMediaSizes(parts, current) {
+  const left = new Map(current ?? [])
+  const sizes = []
+  for (let i = (parts?.length ?? 0) - 1; i >= 0; i--) {
+    const part = parts[i]
+    if (part?.type !== "image" || !left.get(part.data)) continue
+    left.set(part.data, left.get(part.data) - 1)
+    sizes.unshift(decodedBytes(part.data))
+  }
+  return sizes
+}
+
 // promptRefusal is the error a session/prompt answered with, given parts,
 // the prompt sent: agy's "Invalid prompt" as a 400 invalid_request_error no
 // retry gets past, which magpie reads as the request's fault, not the
 // account's (no rest, no next account asked). The agy is let go, as for
 // any failed prompt: the session never took this one, and a fresh session
 // replays what it should hold. An image agy names as undecodable is left
-// out of every later prompt, and the message says so.
-function promptRefusal(error, parts) {
+// out of every later prompt, and the message says so. Images over what agy
+// takes inline: the limit it names is kept, and when the prompt carried
+// earlier images (not of `current`, turnImages) the next request leaves out
+// more of them; only when it carried none is the conversation itself the
+// problem.
+function promptRefusal(error, parts, current = null) {
   const said = String(error?.acpError?.message ?? "")
   if (!error?.acpError || !INVALID_PROMPT.test(said)) return error
+  const over = MEDIA_OVER.exec(said)
+  if (over) {
+    const named = Number(over[1]) * MEDIA_MIB
+    if (named > 0 && named < promptMediaLimit) promptMediaLimit = named
+    const earlier = hasEarlierImage(parts, current)
+    const refusal = new AgentTurnError(`agy bridge: agy turned this request away as sent (${error.message}). ` + (earlier
+      ? "From the next request on, fewer of the conversation's earlier images are attached again, each a note in its place. " +
+        "Send the request again to go on"
+      : "This message's own images are more than agy takes in one request: send it again with fewer or smaller images, " +
+        "or start a new conversation"),
+    "invalid_request_error")
+    refusal.httpStatus = 400
+    refusal.noRetry = true
+    refusal.keepProcess = false
+    return refusal
+  }
   const named = UNDECODABLE_IMAGE.exec(said)
   let image = null
   if (named) {
@@ -2735,6 +3083,34 @@ const NC_BUILD_RETRY_MS = 5 * 60 * 1000
 // the error of a session whose agy then never listed the client's tools.
 let ncBuildFailure = ""
 let ncBuildFailedAt = 0
+// An antivirus that takes nc.exe for Netcat (an unsigned exe of that name
+// in the temp folder that opens local connections; Avira's TR/W64.Malware
+// on a corporate Windows) removes it as soon as it is built, or as soon as
+// agy runs it. Each new session then built it again, and each build was
+// another quarantine and EDR alert, while the agy started with the emptied
+// dir in its PATH listed none of the client's tools (plugins#2805). One that
+// this host built and that is gone within NC_VANISH_MS (a week's sweep
+// takes only an unused one) holds the build off for NC_HELD_MS, on every
+// host of this user: sessions use nc.cmd, which agy 1.6 runs.
+// AGY_BRIDGE_SHIM=cmd never builds it, for a computer whose antivirus
+// would quarantine even the first.
+const WINDOWS_NC_HELD_FILE = "agy-bridge-ncheld"
+const NC_VANISH_MS = 60 * 60 * 1000
+const NC_HELD_MS = 7 * 24 * 60 * 60 * 1000
+const ncBuiltAt = new Map()
+
+// When the hold a quarantined nc.exe put on its build ends, 0 when none
+// holds it.
+async function ncHeldUntil(tmp) {
+  const at = Number(await fs.promises.readFile(path.join(tmp, WINDOWS_NC_HELD_FILE), "utf8").catch(() => ""))
+  const now = Date.now()
+  return Number.isFinite(at) && at > 0 && at <= now && now - at < NC_HELD_MS ? at + NC_HELD_MS : 0
+}
+
+async function holdNcBuild(tmp, how) {
+  await fs.promises.writeFile(path.join(tmp, WINDOWS_NC_HELD_FILE), String(Date.now())).catch(() => {})
+  ncBuildFailure = `nc.exe was removed ${how} it was built, as an antivirus quarantine does, so it isn't built again before ${new Date(Date.now() + NC_HELD_MS).toISOString().slice(0, 10)}`
+}
 // Each nc dir names the runtime that built it, so a build for a newer
 // mcp-server.mjs drops the same runtime's older ones at once: each holds a
 // whole Bun runtime (~115MB), and a week of plugin updates piles them up
@@ -2755,6 +3131,10 @@ async function isFileWithBytes(file) {
 }
 
 async function windowsNcDir() {
+  if (process.env.AGY_BRIDGE_SHIM === "cmd") {
+    ncBuildFailure = "AGY_BRIDGE_SHIM=cmd turns it off"
+    return null
+  }
   if (!windowsNcBuild(process.execPath, MCP_SERVER_PATH, "nc.exe")) {
     ncBuildFailure = `${path.win32.basename(String(process.execPath || ""))} is not Bun, which builds it`
     return null
@@ -2771,6 +3151,16 @@ async function windowsNcDir() {
     const now = new Date()
     await fs.promises.utimes(exe, now, now).catch(() => {})
     return dir
+  }
+  const heldUntil = await ncHeldUntil(tmp)
+  if (heldUntil) {
+    ncBuildFailure = `nc.exe was removed right after it was built, as an antivirus quarantine does, so it isn't built again before ${new Date(heldUntil).toISOString().slice(0, 10)}`
+    return null
+  }
+  const built = ncBuiltAt.get(dir)
+  if (built !== undefined && Date.now() - built < NC_VANISH_MS) {
+    await holdNcBuild(tmp, "soon after")
+    return null
   }
   const build = await fs.promises.mkdtemp(path.join(tmp, WINDOWS_NC_BUILD_PREFIX))
   let copy = null
@@ -2808,10 +3198,16 @@ async function windowsNcDir() {
       // Another host built it at the same time; theirs is as good.
       if (!await isFileWithBytes(exe)) throw error
     }
+    ncBuiltAt.set(dir, Date.now())
+    if (!await isFileWithBytes(exe)) {
+      await holdNcBuild(tmp, "as soon as")
+      return null
+    }
   } finally {
     fs.promises.rm(build, { recursive: true, force: true }).catch(() => {})
     if (copy && copy !== build) fs.promises.rm(copy, { recursive: true, force: true }).catch(() => {})
   }
+  fs.promises.rm(path.join(tmp, WINDOWS_NC_HELD_FILE), { force: true }).catch(() => {})
   sweepWindowsNcDirs(tmp, path.basename(dir), runtimeKey).catch(() => {})
   if (copyBase && copyBase !== tmp) sweepWindowsNcDirs(copyBase, path.basename(dir), runtimeKey).catch(() => {})
   return dir
@@ -3321,7 +3717,7 @@ class Turn {
       const marker = text.lastIndexOf(core)
       if (marker >= 0 && noticeTail(text.slice(marker + core.length), true)) return this.lineFrom(text, marker)
     }
-    const quota = this.quotaEnding(text)
+    const quota = this.quotaEnding(text, undefined, true)
     const ending = Math.max(
       quota,
       this.quotaEnding(text, BUSY_CORE),
@@ -3339,7 +3735,8 @@ class Turn {
       const startsLine = this.startsLine(text, at)
       this.heldQuota = QUOTA_MARKERS.some((marker) => marker.startsWith(tail)) ||
         (startsLine && QUOTA_CORES.some((core) => core.startsWith(tail))) ||
-        (tail[0] === "\n" && limitHead(tail.slice(1)) === "partial") || (startsLine && limitHead(tail) === "partial")
+        (tail[0] === "\n" && limitHead(tail.slice(1)) === "partial") || (startsLine && limitHead(tail) === "partial") ||
+        (tail[0] === "\n" && planHead(tail.slice(1)) === "partial") || (startsLine && planHead(tail) === "partial")
       if (this.heldQuota || AGENT_ERROR_MARKERS.some((marker) => marker.startsWith(tail)) ||
         BUSY_MARKER.startsWith(tail) || AUTH_MARKERS.some((marker) => marker.startsWith(tail)) ||
         (keep > 1 && (RETRY_MARKER.startsWith(tail) || ATTEMPT_MARKER.startsWith(tail) ||
@@ -3373,13 +3770,15 @@ class Turn {
     return at > 0 && text[at - 1] === "\n" && !this.cuts.includes(at) ? at - 1 : at
   }
 
-  // Where agy's quota ending (either of QUOTA_CORES, or LIMIT_LINE's
-  // shape), or another ending matched by its start (BUSY_CORE), starts in
-  // text, with the newline before it: a line of its own that only
-  // whitespace follows, so far. -1 when there is none; one more text
-  // follows was the model quoting it.
-  quotaEnding(text, core) {
-    if (!core) return Math.max(this.limitEnding(text), ...QUOTA_CORES.map((quota) => this.quotaEnding(text, quota)))
+  // Where agy's quota ending (either of QUOTA_CORES, LIMIT_LINE's shape,
+  // or agy 1.6.0's plan ending, PLAN_LINE), or another ending matched by
+  // its start (BUSY_CORE), starts in text, with the newline before it: a
+  // line of its own that only whitespace follows, so far (the plan
+  // ending's links and Error ID too, planTail, a link still streaming
+  // with `partial`). -1 when there is none; one more text follows was the
+  // model quoting it.
+  quotaEnding(text, core, partial = false) {
+    if (!core) return Math.max(this.limitEnding(text), this.planEnding(text, partial), ...QUOTA_CORES.map((quota) => this.quotaEnding(text, quota)))
     const at = text.lastIndexOf(core)
     if (at < 0) return -1
     if (!this.startsLine(text, at) || text.slice(at).trimEnd().includes("\n")) return -1
@@ -3396,6 +3795,23 @@ class Turn {
     const line = text.slice(at, end)
     if (line.includes("\n") || !this.startsLine(text, at) || !LIMIT_LINE.test(line)) return -1
     return this.lineFrom(text, at)
+  }
+
+  // Where agy 1.6.0's plan ending (PLAN_LINE) starts in text, with the
+  // newline before it: the start of a line that only the notice's own
+  // lines (planTail) follow, so far. -1 when there is none, as
+  // quotaEnding's: the model quoting it mid-line, or with its own words
+  // after, is the model's.
+  planEnding(text, partial = false) {
+    for (let at = text.lastIndexOf("⚠"); at >= 0; at = at > 0 ? text.lastIndexOf("⚠", at - 1) : -1) {
+      if (!this.startsLine(text, at)) continue
+      const nl = text.indexOf("\n", at)
+      const line = nl < 0 ? text.slice(at) : text.slice(at, nl)
+      if (!PLAN_LINE.test(line)) return -1
+      if (nl >= 0 && !planTail(text.slice(nl), partial)) return -1
+      return this.lineFrom(text, at)
+    }
+    return -1
   }
 
   // Where agy's status notice (STATUS_LINE) starts in text, with the newline
@@ -3507,7 +3923,8 @@ class Turn {
     } else if (this.quotaEnding(this.heldText) >= 0) {
       this.agentError = true
       this.agentErrorCore = QUOTA_CORE
-      this.quotaNotice = this.heldText.trim().replace(/^⚠ /, "")
+      const plan = this.planEnding(this.heldText)
+      this.quotaNotice = plan >= 0 ? planNotice(this.heldText.slice(plan)) : this.heldText.trim().replace(/^⚠ /, "")
       this.heldText = ""
     } else if (this.quotaEnding(this.heldText, BUSY_CORE) >= 0) {
       this.agentError = true
@@ -3798,6 +4215,11 @@ class Proc {
     // has read its log
     this.sessionMcpKnown = false
     this.sessionMcpRead = 0
+    // whether agy said it gave up on the ide-tools MCP server
+    // (IDE_TOOLS_FAILED) with no new start of it since, and how far
+    // #readIdeTools has read its log
+    this.ideToolsFailed = false
+    this.ideToolsRead = 0
     this.listWaiters = []
     this.watchers = new Set()
     this.deniedPermissions = 0
@@ -3970,6 +4392,8 @@ class Proc {
     // agy starts its log afresh: what it says is this agy's own
     this.sessionMcpKnown = false
     this.sessionMcpRead = 0
+    this.ideToolsFailed = false
+    this.ideToolsRead = 0
 
     const args = [
       "acp",
@@ -4159,7 +4583,7 @@ class Proc {
     if (this.model) await this.#setModel(this.model, this.selection, this.resumed)
     this.phases.set_model_ms = Date.now() - configured
     if (this.tools.length) await this.#waitForToolList(this.toolsVersion)
-    if (!this.toolsListed()) throw toolsUnlistedError(this.tools.length, await toolsUnlistedDiagnosis(this).catch(() => ""))
+    if (!this.toolsListed()) throw toolsUnlistedError(this.tools.length, await toolsUnlistedDiagnosis(this).catch(() => ""), this.ideToolsFailed)
     // agy loads the session's MCP servers seconds after it opened the
     // session; a prompt sent to one that failed to goes without the
     // client's tools (plugins#2297)
@@ -4303,16 +4727,63 @@ class Proc {
     this.currentSelectionKey = selectionKey
   }
 
-  #waitForToolList(version) {
-    if (this.listedVersion >= version || this.dead) return Promise.resolve()
-    return new Promise((resolve) => {
+  // Until agy lists the catalog of that version, TOOL_LIST_WAIT_MS goes
+  // by, or agy says it gave up on the ide-tools MCP server
+  // (IDE_TOOLS_FAILED): it lists none after that.
+  async #waitForToolList(version) {
+    if (this.listedVersion >= version || this.dead) return
+    await this.#readIdeTools()
+    if (this.ideToolsFailed || this.listedVersion >= version) return
+    let watching = true
+    await new Promise((resolve) => {
       const waiter = { version, resolve, timer: null }
-      waiter.timer = setTimeout(() => {
+      const done = () => {
+        watching = false
+        clearTimeout(waiter.timer)
         this.listWaiters = this.listWaiters.filter((item) => item !== waiter)
         resolve()
-      }, TOOL_LIST_WAIT_MS)
+      }
+      waiter.resolve = done
+      waiter.timer = setTimeout(done, TOOL_LIST_WAIT_MS)
       this.listWaiters.push(waiter)
+      const watch = async () => {
+        while (watching && !this.dead) {
+          await new Promise((next) => setTimeout(next, SESSION_MCP_POLL_MS))
+          if (!watching) return
+          await this.#readIdeTools()
+          if (this.ideToolsFailed) return done()
+        }
+        if (watching) done()
+      }
+      watch().catch(() => {})
     })
+  }
+
+  // what agy's log says of the ide-tools MCP server since the last read: a
+  // new start of it clears a failure before it (IDE_TOOLS_PRELOAD); a line
+  // cut by the read is read whole next time
+  async #readIdeTools() {
+    if (!this.logPath) return
+    let handle
+    try {
+      handle = await fs.promises.open(this.logPath, "r")
+      const { size } = await handle.stat()
+      if (size < this.ideToolsRead) this.ideToolsRead = 0
+      if (size <= this.ideToolsRead) return
+      const buffer = Buffer.alloc(size - this.ideToolsRead)
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, this.ideToolsRead)
+      const bytes = buffer.subarray(0, bytesRead)
+      const end = bytes.lastIndexOf(0x0a) + 1
+      this.ideToolsRead += end
+      for (const line of bytes.subarray(0, end).toString("utf8").split("\n")) {
+        if (line.includes(IDE_TOOLS_FAILED)) this.ideToolsFailed = true
+        else if (line.includes(IDE_TOOLS_PRELOAD)) this.ideToolsFailed = false
+      }
+    } catch {
+      // unread, it says nothing
+    } finally {
+      await handle?.close().catch(() => {})
+    }
   }
 
   // The client's name of a tool agy names: its own, or the one agyToolName
@@ -4586,7 +5057,7 @@ class Proc {
     return Math.max(1, estimateInputTokens(body) - this.omittedHistoryTokens)
   }
 
-  startTurn(content, messages, model, selection, seeds = []) {
+  startTurn(content, messages, model, selection, seeds = [], currentImages = null) {
     if (this.dead) throw this.deadError
     if (this.retiring) throw new BusyError("agy bridge: this conversation's process is being retired")
     if (this.turn) throw new BusyError("agy bridge: this conversation still has an unfinished response")
@@ -4595,6 +5066,9 @@ class Proc {
     }
     const turn = new Turn(this, messages)
     turn.model = model
+    // the newest message's images (turnImages): a prompt agy turns away for
+    // its images is told apart by them (promptRefusal)
+    turn.currentImages = currentImages
     // the rows agy holds once this turn's prompt went in, and once each
     // step's results went in (recordToolResults): where a rebase may cut
     // the session (sessionPrefix)
@@ -4623,14 +5097,14 @@ class Proc {
         turn.arm()
         this.sessionPrompts++
         let ended = false
-        const sent = leaveOutUndecodable(userTurnParts(parts, this.slashCommands))
+        const sent = fitPromptMedia(leaveOutUndecodable(userTurnParts(parts, this.slashCommands)), turn.currentImages, UNCAPPED_EARLIER)
         const reply = this.conn.request("session/prompt", { sessionId: this.sessionId, prompt: sent })
         reply.then(() => { ended = true }, () => { ended = true })
         while (!ended) {
           await new Promise((resolve) => setTimeout(resolve, SEED_CANCEL_EVERY_MS))
           if (!ended && !this.dead) this.conn.notify("session/cancel", { sessionId: this.sessionId })
         }
-        await reply.catch((error) => { throw promptRefusal(error, sent) })
+        await reply.catch((error) => { throw promptRefusal(error, sent, turn.currentImages) })
       }
       await new Promise((resolve) => setTimeout(resolve, SEED_SETTLE_MS))
       return !turn.cancelRequested
@@ -4685,8 +5159,27 @@ class Proc {
       this.turnSeq - this.foldReusedAtTurn <= 1
   }
 
-  canReuseAcrossFold() {
-    return !this.foldOverfull() && !this.foldLooping()
+  // A client's fold that leaves its transcript (`messages`, with the
+  // session's instructions) under half the live window, on a session past
+  // FOLD_SHRUNK_FLOOR: the client compacted to free room the kept session
+  // would hand straight back, whatever window the client itself has. Pi at
+  // a 400k window compacted 76 messages to 28,702 tokens, and the session
+  // kept through the fold read 198,994 from the cache on the next answer
+  // (plugins#2699): foldOverfull's half of Gemini 4 Hydrogen's own window,
+  // 491,520, is past anything a 400k client can reach. The transcript is
+  // the estimate on the session's learned scale (inputTokenScale). null
+  // when the session is under the floor or the transcript is half or more.
+  foldShrunk(messages) {
+    const window = this.sessionWindow()
+    if (!Array.isArray(messages) || window < FOLD_SHRUNK_FLOOR) return null
+    const scale = Number.isFinite(this.inputTokenScale) ? Math.max(0.5, Math.min(1.5, this.inputTokenScale)) : 1
+    const transcript = tokenCount(estimateInputTokens({ system: this.instructions, messages }) * scale)
+    return transcript * 2 < window ? { window, transcript } : null
+  }
+
+  // `messages` is the folded history; without it only the window rules apply.
+  canReuseAcrossFold(messages) {
+    return !this.foldOverfull() && !this.foldLooping() && !this.foldShrunk(messages)
   }
 
   noteFoldReuse() {
@@ -4821,7 +5314,9 @@ class Proc {
         // (cloak.mjs, USER_TURNED_AWAY), and
         // reads a command name anywhere in it as the user running that
         // command (cloak.mjs, defuseSlashCommands)
-        promptParts = leaveOutUndecodable(userTurnParts(promptParts, this.slashCommands))
+        // and within what agy takes inline: a cancelled turn's prompt or late
+        // results go in with this one (fitPromptMedia)
+        promptParts = fitPromptMedia(leaveOutUndecodable(userTurnParts(promptParts, this.slashCommands)), turn.currentImages, UNCAPPED_EARLIER)
         const promptNumber = turn.beginPrompt(promptParts, lateCalls)
         turn.promptInFlight = true
         this.sessionPrompts++
@@ -4831,7 +5326,7 @@ class Proc {
         try {
           const sent = promptParts.length ? promptParts : [{ type: "text", text: "" }]
           result = await this.conn.request("session/prompt", { sessionId: this.sessionId, prompt: sent })
-            .catch((error) => { throw promptRefusal(error, sent) })
+            .catch((error) => { throw promptRefusal(error, sent, turn.currentImages) })
           respondedAt = Date.now()
         } finally {
           turn.promptInFlight = false
@@ -4948,7 +5443,7 @@ class Proc {
     if (core === QUOTA_CORE) {
       // Google's own words, the reset with them: magpie rests the account
       // until then and asks the next one
-      return withReset(new AgentTurnError(`agy bridge: Antigravity quota reached: ${turn.quotaNotice}`, "rate_limit_error"), turn.quotaNotice)
+      return withReset(new AgentTurnError(thirdPartyWhy(`agy bridge: Antigravity quota reached: ${turn.quotaNotice}`, turn.quotaNotice), "rate_limit_error"), turn.quotaNotice)
     }
     if (core === STATUS_CORE) return this.#statusError(turn.quotaNotice)
     if (core === BUSY_CORE) {
@@ -5031,7 +5526,7 @@ class Proc {
     }
     if (QUOTA_DETAIL_RE.test(detail) || quotaReached(detail)) {
       return withReset(new AgentTurnError(
-        `agy bridge: Antigravity quota or rate limit reached${detail ? ": " + detail : ""}${refused429(detail) ? " — Antigravity answers this same bare 429 to a system prompt it turns away whatever quota is left, so if quota is left it is not a quota and waiting won't help: something in this agent's system prompt is being matched" : ""}`,
+        `${thirdPartyWhy(`agy bridge: Antigravity quota or rate limit reached${detail ? ": " + detail : ""}`, detail)}${refused429(detail) ? " — Antigravity answers this same bare 429 to a system prompt it turns away whatever quota is left, so if quota is left it is not a quota and waiting won't help: something in this agent's system prompt is being matched" : ""}`,
         "rate_limit_error",
       ), detail)
     }
@@ -5116,7 +5611,7 @@ class Proc {
       if (!fallback || closing || this.turn !== turn || turn.done || turn.cancelRequested) return
       if (process.env.AGY_BRIDGE_PRECHECK_CANCEL === "0") return
       // Let ACP confirm a held quota ending so the existing error can carry its reset.
-      const quota = turn.quotaEnding(turn.heldText)
+      const quota = turn.quotaEnding(turn.heldText, undefined, true)
       if (quota >= 0 && QUOTA_RESET_RE.test(turn.heldText.slice(quota))) return
       // An incomplete ending gets until the next update or the prompt response.
       // shortcut: the fallback waits for one more ACP update only, so a quota notice split into three or more chunks may lose its reset time; wait until the held text resolves if agy is seen splitting it that way
@@ -6560,7 +7055,7 @@ function parkRebase(proc, turn, messages, history, opts, convKey) {
   // Do not rebase onto an overfull or looping session when the client folded
   // earlier history to free context (plugins#2490): resuming the same ACP
   // session keeps every folded turn in agy and repeats the compaction loop.
-  if (!proc.canReuseAcrossFold() && isClientFoldForRebase(proc, history, turn)) return null
+  if (isClientFoldForRebase(proc, history, turn) && !proc.canReuseAcrossFold(history)) return null
   // the rows may reach into the request's own last messages (the results
   // agy already took), never all of them: something must follow
   const rows = sessionPrefix(proc, turn, messages, messages.length - 1)
@@ -6593,6 +7088,12 @@ function rebaseRequestTakes(entry, opts) {
     entry.requestHash === historyDigest(messages.slice(0, entry.requestCount))
 }
 
+// Concurrent branches use a request suffix. Side questions have their own
+// temporary keys and never participate in history lookup.
+function historyCandidateAccount(key) {
+  return /^(.*?)[0-9a-f]{64}(?:#req_[0-9a-f]{8})?$/.exec(key)?.[1]
+}
+
 // A changed work directory or an older conversation key can leave the same
 // session under another key. Only take a unique compatible history in the
 // same account and client scope.
@@ -6603,13 +7104,14 @@ function takeParked(convKey, opts, miss = {}) {
   // A directory change can require a history lookup under a different key.
   // Include newer disk checkpoints in this lookup without caching unrelated entries.
   const candidates = new Map(parked)
+  const legacyKey = !convKey.includes("#") && opts.legacyConvKey ? opts.legacyConvKey : ""
   for (const entry of entries) {
     if (unparked.has(entry.key)) continue
     const cached = candidates.get(entry.key)
     if (!cached || entry.at > cached.at) candidates.set(entry.key, entry)
   }
   let key = convKey
-  if (!candidates.has(key) && opts.legacyConvKey && candidates.has(opts.legacyConvKey)) key = opts.legacyConvKey
+  if (!candidates.has(key) && legacyKey && candidates.has(legacyKey)) key = legacyKey
   const now = Date.now()
   const hashes = new Map()
   let currentHash, legacyHash
@@ -6680,9 +7182,9 @@ function takeParked(convKey, opts, miss = {}) {
   } else {
     miss.reason = "none"
     const account = /^(.*?)[0-9a-f]{64}$/.exec(convKey)?.[1]
-    if (account == null || !opts.history?.length) return null
+    if (convKey.includes("#") || account == null || !opts.history?.length) return null
     for (const [candidateKey, candidate] of candidates) {
-      if (/^(.*?)[0-9a-f]{64}$/.exec(candidateKey)?.[1] !== account) continue
+      if (historyCandidateAccount(candidateKey) !== account) continue
       if (candidate.userId != null && candidate.userId !== (opts.userId || "")) continue
       if (candidate.sessionScope != null && candidate.sessionScope !== (opts.sessionScope || "")) continue
       if (candidate.rebase) continue
@@ -6979,6 +7481,130 @@ function matchCancelledContinuation(proc, opts) {
   }
 }
 
+// 取消后工具调用会从登记表清除，用已交付的结果 ID 和历史找回原分支。
+function cancelledToolHolder(convKey, opts, results) {
+  const prefix = convKey + "#req_"
+  let found = null
+  for (const [key, proc] of pool) {
+    if ((key !== convKey && !key.startsWith(prefix)) || !proc.cancelledExpectedBase || proc.dead || proc.retiring ||
+      (proc.turn && !proc.turn.cancelRequested) || !sameAccount(proc)) continue
+    const last = proc.cancelledExpectedBase.at(-1)?.content
+    if (!Array.isArray(last) || !results.every(result => last.some(block =>
+      block?.type === "tool_result" && block.tool_use_id === result.tool_use_id))) continue
+    if (!matchCancelledContinuation(proc, opts)) continue
+    if (found) return null
+    found = proc
+  }
+  return found
+}
+
+// Compatibility check for reusing an idle process on this request without
+// mutating it. Returns the matched history metadata, or null if incompatible.
+function procMatchForOpts(proc, opts, isFreshConversation) {
+  if (!proc || proc.dead || proc.retiring || proc.turn) return null
+  if (!sameAccount(proc) || proc.bridgeEpoch !== bridgeEpoch ||
+    (!proc.hasSentFirstTurn && proc.workDir !== opts.workDir) || proc.media !== opts.media ||
+    proc.search !== !!opts.search || proc.orchestrator !== !!opts.orchestrator ||
+    !sameInstructions(proc.instructions, opts.instructions)) return null
+  let matchedHistory = opts.history
+  if (proc.unsentPrompt && Array.isArray(opts.messages) && Array.isArray(proc.expectedMessages)) {
+    const k = proc.expectedMessages.length
+    if (k > matchedHistory.length && k <= opts.messages.length &&
+      proc.matchesHistory(opts.messages.slice(0, k))) {
+      matchedHistory = opts.messages.slice(0, k)
+    }
+  }
+  const continuedFresh = isFreshConversation && proc.hasSentFirstTurn &&
+    isContinuedOpening(proc, Array.isArray(opts.messages) ? opts.messages[0] : null)
+  const retriedOpening = isFreshConversation && proc.failedOpening
+  const historyMatch = historyMatchKind(proc, matchedHistory)
+  if (!(Boolean(historyMatch) || continuedFresh)) return null
+  if (isFreshConversation && proc.hasSentFirstTurn && !continuedFresh && !retriedOpening) return null
+  return { matchedHistory, continuedFresh, historyMatch }
+}
+
+// Find the most recently used idle sibling process forked from `convKey`
+// (`${convKey}#...`) whose history matches this follow-up request.
+function findMatchingForkProc(convKey, opts, isFreshConversation) {
+  if (isFreshConversation) return null
+  const prefix = `${convKey}#`
+  let best = null
+  for (const [key, proc] of pool) {
+    if (!key.startsWith(prefix)) continue
+    if (!procMatchForOpts(proc, opts, false)) continue
+    if (!best || proc.lastUsed > best.lastUsed) best = proc
+  }
+  return best
+}
+
+function sameMessagesAsTurn(expected, actual) {
+  if (!Array.isArray(expected) || !Array.isArray(actual)) return false
+  return sameHistory(expected, actual) || sameHistoryUpToMasking(expected, actual)
+}
+
+function turnCarriesCall(turn, messages) {
+  const ids = new Set((turn?.calls || []).map((call) => call.id).filter(Boolean))
+  if (!ids.size || !Array.isArray(messages)) return false
+  return messages.some((message) => Array.isArray(message?.content) && message.content.some((block) =>
+    (block?.type === "tool_use" && ids.has(block.id)) ||
+    (block?.type === "tool_result" && ids.has(block.tool_use_id))))
+}
+
+// True when `opts` is a resend of `turn`, references a tool call emitted by
+// `turn`, or continues past `turn`'s starting prompt before `turn` finishes.
+// False when `opts` is an independent branch forked from a shared prefix.
+function isSameOrDependentTurn(proc, turn, opts) {
+  const messages = opts.messages
+  if (!Array.isArray(messages) || !messages.length) return true
+  const marks = Array.isArray(turn.rowMarks) ? turn.rowMarks : []
+  for (const mark of marks) {
+    if (sameMessagesAsTurn(mark, messages)) return true
+  }
+  if (Array.isArray(proc.expectedMessages) && sameMessagesAsTurn(proc.expectedMessages, messages)) return true
+  if (turnCarriesCall(turn, messages)) return true
+  const turnStart = marks[0]
+  if (Array.isArray(turnStart) && turnStart.length > 0) {
+    if (messages.length >= turnStart.length &&
+      sameMessagesAsTurn(turnStart, messages.slice(0, turnStart.length))) {
+      return true
+    }
+    const history = opts.history
+    if (Array.isArray(history) && history.length >= turnStart.length &&
+      sameMessagesAsTurn(turnStart, history.slice(0, turnStart.length))) {
+      return true
+    }
+  }
+  return false
+}
+
+// Find any live forked sibling (`${convKey}#...`) currently running the same
+// or a dependent turn, so resends of a forked turn are still rejected as busy.
+function findActiveDuplicateSibling(convKey, opts, isFreshConversation) {
+  const prefix = `${convKey}#`
+  for (const [key, proc] of pool) {
+    if (!key.startsWith(prefix) || !proc || proc.dead || !proc.turn) continue
+    if (staleTurnVerdict(proc, proc.turn).stale) continue
+    if (isFreshConversation && proc.turn.model !== opts.model) continue
+    if (isSameOrDependentTurn(proc, proc.turn, opts)) return proc
+  }
+  return null
+}
+
+async function tryReuseSibling(sibling, opts) {
+  const match = procMatchForOpts(sibling, opts, false)
+  if (!match) return null
+  await sibling.updateTools(opts.tools, opts.hostedTools)
+  if (sibling.toolsListed()) {
+    if (match.historyMatch === "fold") sibling.noteFoldReuse()
+    if (match.matchedHistory.length) sibling.stateless = false
+    return { proc: sibling, history: match.matchedHistory }
+  }
+  sibling.retiring = true
+  dropFromPool(sibling)
+  await sibling.stop().catch(() => {})
+  return null
+}
+
 // begin, when given, starts the turn inside the same locks, so a request that
 // waits on them sees this one's turn and is never handed a process about to be busy.
 async function acquireProc(agyPath, convKey, opts, isFreshConversation, forceNew = false, begin = null) {
@@ -7001,14 +7627,34 @@ async function acquireProc(agyPath, convKey, opts, isFreshConversation, forceNew
     const outcome = await withAcquireLocks(keys, async () => {
       const locked = new Set(keys)
       if (attempt === 0) await evictIdle()
-      if (!forceNew && !opts.unmatchedToolResults && !pool.get(convKey)) {
-        const candidate = (isFreshConversation ? findLiveContinuedProc(opts) : findRemaskedProc(convKey, opts)) ??
-          findCompactedProc(convKey, opts) ??
-          findStatelessDonor(opts, launch) ?? (isFreshConversation ? findIdleDonor(opts, idleLaunch) : null)
-        const needed = candidate?.convKey
-        if (needed && !locked.has(needed) && attempt < 2) return { retry: needed }
+      if (!forceNew && !opts.unmatchedToolResults) {
+        const dupSibling = !opts.hasToolResults ? findActiveDuplicateSibling(convKey, opts, isFreshConversation) : null
+        if (dupSibling) {
+          if (!dupSibling.turn.attached && dupSibling.turn.hasPendingMcp() &&
+            !locked.has(dupSibling.convKey) && attempt < 2) {
+            return { retry: dupSibling.convKey }
+          }
+        } else {
+          const primary = pool.get(convKey)
+          if (!primary) {
+            const candidate = findMatchingForkProc(convKey, opts, isFreshConversation) ??
+              (isFreshConversation ? findLiveContinuedProc(opts) : findRemaskedProc(convKey, opts)) ??
+              findCompactedProc(convKey, opts) ??
+              findStatelessDonor(opts, launch) ?? (isFreshConversation ? findIdleDonor(opts, idleLaunch) : null)
+            const needed = candidate?.convKey
+            if (needed && !locked.has(needed) && attempt < 2) return { retry: needed }
+          } else if (!opts.hasToolResults && !procMatchForOpts(primary, opts, isFreshConversation)) {
+            const sibling = findMatchingForkProc(convKey, opts, isFreshConversation)
+            const needed = sibling?.convKey
+            if (needed && !locked.has(needed) && attempt < 2) return { retry: needed }
+          }
+        }
       }
       const value = await acquireProcLocked(agyPath, convKey, opts, isFreshConversation, forceNew, locked, launch, idleLaunch)
+      if (value?.retry) {
+        if (attempt < 2) return { retry: value.retry }
+        throw new BusyError("agy bridge: this conversation still has an unfinished response")
+      }
       return { value: begin ? { ...value, turn: await begin(value.proc, value.history, value.answeredIds) } : value }
     })
     if (outcome.retry) {
@@ -7036,7 +7682,56 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
     await reclaimStaleTurn(existing, orphan)
     existing = null
   }
-  if (existing && !existing.dead && existing.turn) {
+  // Handle a matching active forked sibling before touching primary: recover
+  // detached pending-MCP siblings with the same lineage transitions as primary
+  // (dropped -> keepDroppedTurn, fork/answered -> reclaimStaleTurn, conflict -> 400),
+  // and reject still-active resends with 503 even if primary has finished or gone idle.
+  let reclaimedSibling = false
+  let keptSibling = null
+  if (!forceNew && !opts.hasToolResults) {
+    for (;;) {
+      const dupSibling = findActiveDuplicateSibling(convKey, opts, isFreshConversation)
+      if (!dupSibling) break
+      if (dupSibling.turn.cancelRequested) {
+        await Promise.race([dupSibling.turn.settled, new Promise((resolve) => setTimeout(resolve, CANCEL_SETTLE_MS))])
+        if (dupSibling.dead || !dupSibling.turn || staleTurnVerdict(dupSibling, dupSibling.turn).stale) continue
+      }
+      let lineage = lineageVerdict(dupSibling, dupSibling.turn, opts)
+      if (lineage === "dropped" || lineage === "fork" || lineage === "answered") {
+        if (!lockedKeys.has(dupSibling.convKey)) return { retry: dupSibling.convKey }
+        const held = dupSibling.turn
+        if (lineage === "dropped") {
+          const kept = await keepDroppedTurn(dupSibling, held, opts)
+          logBridgeEvent(dupSibling, held, kept ? "kept" : "keep_failed", "lineage_dropped", opts)
+          if (kept) {
+            keptSibling = dupSibling
+            break
+          }
+          lineage = "fork"
+        }
+        if (dupSibling.turn === held) {
+          logBridgeEvent(dupSibling, held, "superseded", lineage === "fork" ? "lineage_fork" : "lineage_answered", opts,
+            { superseded_turn_id: held.turnId })
+          await reclaimStaleTurn(dupSibling, held, SUPERSEDED_NOTE)
+        } else {
+          dupSibling.historyInvalid = true
+          dropFromPool(dupSibling)
+          await dupSibling.stop().catch(() => {})
+        }
+        reclaimedSibling = true
+        continue
+      }
+      if (lineage === "conflict") {
+        throw new ConflictError("agy bridge: this request carries the pending tool call but no matching result. Stop resending it; send the tool result or continue from the last self-consistent message.", "tool_state_conflict")
+      }
+      throw new BusyError("agy bridge: this conversation still has an unfinished response")
+    }
+  }
+  if (keptSibling && existing && !existing.dead) {
+    const reused = await tryReuseSibling(keptSibling, opts)
+    if (reused) return reused
+  }
+  if (existing && !existing.dead && existing.turn && !reclaimedSibling && !keptSibling) {
     let lineage = lineageVerdict(existing, existing.turn, opts)
     if (lineage === "dropped") {
       const held = existing.turn
@@ -7053,6 +7748,12 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
     } else if (lineage === "conflict") {
       throw new ConflictError("agy bridge: this request carries the pending tool call but no matching result. Stop resending it; send the tool result or continue from the last self-consistent message.", "tool_state_conflict")
     }
+  }
+  // If the primary slot is empty, reclaim an idle compatible sibling fork so
+  // its follow-ups keep their warm session under the canonical key.
+  if (!existing && !forceNew && !isFreshConversation) {
+    const candidate = findMatchingForkProc(convKey, opts, false)
+    if (candidate && lockedKeys.has(candidate.convKey)) existing = rekeyProc(candidate, convKey)
   }
   // A flattened, growing first message changes conversationKey, so the live
   // session is under the previous key. Reuse it when the new opening continues
@@ -7083,7 +7784,8 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
   let key = convKey
   let siblings = null
   if (existing && !existing.dead && existing.turn && isFreshConversation && !forceNew &&
-    !opts.hasToolResults && !existing.turn.cancelRequested && existing.turn.model !== opts.model) {
+    !opts.hasToolResults && !existing.turn.cancelRequested && !existing.turn.steering &&
+    existing.turn.model !== opts.model) {
     // A new conversation that opens as a running one did (one system prompt and
     // one first message), for another model, is a conversation of its own, not
     // a resend of the running one: magpie's Test models sends every model the
@@ -7093,10 +7795,37 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
     key = `${convKey}#${opts.reqId || randomBytes(4).toString("hex")}`
     existing = null
     why = "concurrent_opening"
+  } else if (existing && !existing.dead && existing.turn && !existing.retiring && !forceNew &&
+    !opts.hasToolResults && !existing.turn.cancelRequested && !existing.turn.steering &&
+    (existing.turn.attached || !existing.turn.hasPendingMcp() || reclaimedSibling || Boolean(keptSibling)) &&
+    !isSameOrDependentTurn(existing, existing.turn, opts)) {
+    // A distinct branch sharing this conversationKey (a user follow-up arriving
+    // beside a post-turn background task, or a side chat opened while the main
+    // turn streams, plugins#1471) runs in an isolated process without killing
+    // the active turn. Exact/masked resends and continuations of the running
+    // turn are still rejected with 503 above/below.
+    const sibling = findMatchingForkProc(convKey, opts, isFreshConversation)
+    if (sibling && lockedKeys.has(sibling.convKey)) {
+      const reused = await tryReuseSibling(sibling, opts)
+      if (reused) return reused
+    }
+    key = `${convKey}#${opts.reqId || randomBytes(4).toString("hex")}`
+    existing = null
+    why = "concurrent_fork"
   }
   if (existing) {
     if (!existing.dead && existing.turn) {
       throw new BusyError("agy bridge: this conversation still has an unfinished response")
+    }
+    if (!forceNew && !opts.hasToolResults && !isFreshConversation &&
+      !procMatchForOpts(existing, opts, false)) {
+      // Another branch finished on `existing`, while an idle sibling fork holds
+      // this branch's exact history: continue on that warm sibling in place.
+      const sibling = findMatchingForkProc(convKey, opts, false)
+      if (sibling && lockedKeys.has(sibling.convKey)) {
+        const reused = await tryReuseSibling(sibling, opts)
+        if (reused) return reused
+      }
     }
     let matchedHistory = opts.history
     let cancelledMatch = null
@@ -7195,7 +7924,8 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
         existing.model === opts.model && existing.instructions === opts.instructions &&
         existing.toolsSignature === JSON.stringify(opts.tools ?? []) &&
         opts.replayLaunch && existing.launchKey === opts.replayLaunch) {
-        return await replaceSession(existing, key, opts, "history_replay")
+        const replaced = await replaceSession(existing, key, opts, "history_replay")
+        if (replaced) return replaced
       }
       // An idle session that went on past rows the client never kept (a
       // side question answered after a step's results, then left out of
@@ -7210,7 +7940,8 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
       ? statelessDonor(existing, launch, opts.userId || "", opts.sessionScope || "", opts.workDir)
       : why === "fresh_after_first" && sameOpeningDonor(existing, launch, opts))) {
       // the same stateless request again: its agy answers it in a new session
-      return await replaceSession(existing, key, opts, why, siblings)
+      const replaced = await replaceSession(existing, key, opts, why, siblings)
+      if (replaced) return replaced
     }
     existing.retiring = true
     dropFromPool(existing)
@@ -7219,7 +7950,10 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
   const forceNewFresh = forceNew || !!opts.unmatchedToolResults
   if (!forceNewFresh && isFreshConversation && launch && statelessRequest(opts)) {
     const donor = findStatelessDonor(opts, launch)
-    if (donor && lockedKeys.has(donor.convKey) && key === convKey) return await replaceSession(donor, key, opts, "stateless_reuse")
+    if (donor && lockedKeys.has(donor.convKey) && key === convKey) {
+      const replaced = await replaceSession(donor, key, opts, "stateless_reuse")
+      if (replaced) return replaced
+    }
   }
   // a new conversation takes the agy of one gone quiet, before a spare: its
   // backend is up, so the session opens in milliseconds
@@ -7234,7 +7968,7 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
   // on in the session parked at its step (parkStep)
   // or the live session it left, parked for a rebase (parkRebase)
   const parkMiss = { reason: isFreshConversation ? null : forceNewFresh && !opts.resumeStep && !opts.rebase ? "forced" : null }
-  let resume = isFreshConversation || (forceNewFresh && !opts.resumeStep && !opts.rebase) ? null : takeParked(convKey, opts, parkMiss)
+  let resume = isFreshConversation || key !== convKey || (forceNewFresh && !opts.resumeStep && !opts.rebase) ? null : takeParked(convKey, opts, parkMiss)
   // never two agy in one session: the one that parked it may still be
   // stopping, in this host or another (rebaseHolderGone)
   if (resume?.rebase && !(await rebaseHolderGone(resume))) {
@@ -7257,7 +7991,8 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
   let proc = spare ?? new Proc(agyPath, key, { ...opts, resume })
   // an agy that couldn't load the session's MCP servers (the client's
   // tools) is stopped, and the session opens again in a new one: stopped
-  // first, so a resumed session is never held by two (plugins#2297)
+  // first, so a resumed session is never held by two (plugins#2297). So
+  // is one that never listed them (toolsUnlistedError's freshAgy).
   let sessionMcpRetries = 0
   for (;;) {
     try {
@@ -7266,7 +8001,7 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
       break
     } catch (error) {
       await proc.stop().catch(() => {})
-      if (error?.code !== "session_mcp_missing" || sessionMcpRetries >= SESSION_MCP_RETRIES) throw error
+      if (!toolsRetryable(error) || sessionMcpRetries >= SESSION_MCP_RETRIES) throw error
       sessionMcpRetries++
       proc = new Proc(agyPath, key, { ...opts, resume })
     }
@@ -7296,12 +8031,20 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
   return { proc, history: proc.resumedStep || proc.resumedRebase ? resume.expectedMessages : opts.history }
 }
 
+// Whether a session's open failed for the client's tools in a way a new
+// agy may not: its session's MCP servers not loaded (plugins#2297), or
+// the tools never listed (toolsUnlistedError's freshAgy).
+function toolsRetryable(error) {
+  return error?.code === "session_mcp_missing" || (error?.code === "tools_not_loaded" && error.freshAgy === true)
+}
+
 // Open this request's session in an idle agy that answered one
 // (findStatelessDonor), or in the agy whose history the client rewrote,
 // instead of starting another: agy's first session/new boots its backend and
 // takes seconds, a later one milliseconds. The donor's conversation keeps no
 // live session: a follow-up to it replays its history, as after any lost
-// session.
+// session. Null when the donor's agy couldn't take the client's tools
+// (toolsRetryable): it is stopped, and the session opens in a new one.
 async function replaceSession(donor, key, opts, why, siblings = null) {
   const previousKey = donor.convKey
   dropFromPool(donor)
@@ -7312,6 +8055,7 @@ async function replaceSession(donor, key, opts, why, siblings = null) {
   } catch (error) {
     donor.retiring = true
     await donor.stop().catch(() => {})
+    if (toolsRetryable(error)) return null
     throw error
   }
   pool.set(key, donor)
@@ -7952,8 +8696,9 @@ function historyMatchKind(proc, messages, expected = proc.expectedMessages) {
   // already near the window, or folding on consecutive turns, goes on
   // reporting its old context and traps auto-compacting clients in a loop
   // (plugins#2490). That one starts over from the folded history instead.
-  const canReuse = typeof proc.canReuseAcrossFold === "function" ? proc.canReuseAcrossFold() : true
-  return compactedEarlierHistory(expected, messages) && canReuse ? "fold" : null
+  if (!compactedEarlierHistory(expected, messages)) return null
+  const canReuse = typeof proc.canReuseAcrossFold === "function" ? proc.canReuseAcrossFold(messages) : true
+  return canReuse ? "fold" : null
 }
 
 function pendingTurnBefore(proc, turn, history) {
@@ -7998,7 +8743,7 @@ function pendingTurnHistoryMatch(proc, turn, history) {
   const cut = cutEarlierHistoryKind(before.expectedBefore, before.actualBefore)
   if (cut === "cleared") return "cleared"
   if (cut === "cut" || compactedEarlierHistory(before.expectedBefore, before.actualBefore)) {
-    const canReuse = typeof proc.canReuseAcrossFold === "function" ? proc.canReuseAcrossFold() : true
+    const canReuse = typeof proc.canReuseAcrossFold === "function" ? proc.canReuseAcrossFold(history) : true
     return canReuse ? "fold" : null
   }
   return null
@@ -8021,10 +8766,12 @@ function isMatchedClientFold(proc, actual, turn = null) {
 }
 
 // The window and limit of a session `actual` folds that was too full to keep
-// through the fold (foldOverfull), for the log rows; null otherwise.
+// through the fold (foldOverfull), or its window and the folded transcript
+// when the fold left under half of it (foldShrunk), for the log rows; null
+// otherwise.
 function foldedOverfull(proc, actual, turn = null) {
   if (!isMatchedClientFold(proc, actual, turn)) return null
-  return proc.foldOverfull()
+  return proc.foldOverfull() || (typeof proc.foldShrunk === "function" ? proc.foldShrunk(actual) : null)
 }
 
 // Whether `actual` is a client fold or compaction that parkRebase must not
@@ -8872,7 +9619,7 @@ function findRemaskedProc(convKey, opts) {
   for (const proc of pool.values()) {
     if (proc.media !== opts.media || proc.search !== !!opts.search || proc.orchestrator !== !!opts.orchestrator) continue
     if (proc.dead || proc.retiring || proc.turn || !proc.hasSentFirstTurn) continue
-    if (proc.convKey === convKey || /^(.*?)[0-9a-f]{64}$/.exec(proc.convKey)?.[1] !== account) continue
+    if (proc.convKey === convKey || historyCandidateAccount(proc.convKey) !== account) continue
     if ((proc.userId || "") !== (opts.userId || "")) continue
     if ((proc.sessionScope || "") !== (opts.sessionScope || "")) continue
     if (!sameInstructions(proc.instructions, opts.instructions)) continue
@@ -13458,7 +14205,19 @@ async function beginTurn(proc, history, body, callerWorkDir, model, selection, a
       throw new ReplayTooLarge(initial.stats, budget, proc.agentVersion)
     }
   }
-  let contentParts = mergePromptParts(baseParts, reminder)
+  // within what agy takes inline (fitPromptMedia): the newest message's
+  // images whole, the newest few earlier ones, a note for each older one.
+  // Before the split, so a replay over several prompts keeps its newest.
+  const current = turnImages(body)
+  let contentParts = fitPromptMedia(mergePromptParts(baseParts, reminder), current)
+  const turnSizes = turnMediaSizes(contentParts, current)
+  if (turnSizes.reduce((sum, size) => sum + size, 0) > promptMediaLimit) {
+    if (isFirstTurn) {
+      dropFromPool(proc)
+      await proc.stop().catch(() => {})
+    }
+    throw new TurnMediaTooLarge(turnSizes)
+  }
   let seeds = []
   // a later turn too: a pasted log over 128 KiB was cut by agy
   if (seedsHistory(proc.agentVersion) && promptTextBytes(contentParts) > maxInitialPromptBytes()) {
@@ -13502,7 +14261,7 @@ async function beginTurn(proc, history, body, callerWorkDir, model, selection, a
       messagesExceedBytes(messages, clipThreshold)
     proc.omittedHistoryTokens = promptClipped ? rawEstimate - sentEstimate : 0
   }
-  return proc.startTurn(contentParts, body.messages, model, selection, seeds)
+  return proc.startTurn(contentParts, body.messages, model, selection, seeds, current)
 }
 
 // Only a threshold is needed here. Stringifying all the history again
@@ -13778,6 +14537,25 @@ function withPlan(result) {
   return plan && result && !result.plan ? { ...result, plan } : result
 }
 
+// paidPools is a reading that names a pool a free plan does not have.
+// agy usage names no plan; Claude & GPT is the pool that shows up when an
+// account moves to Pro or Ultra (plugins#2664).
+function paidPools(result) {
+  if (!result || result.notRead || typeof result.error === "string" || !Array.isArray(result.windows)) return false
+  return result.windows.some(w => typeof w?.pool === "string" && /^claude\s*&\s*gpt$/i.test(w.pool))
+}
+
+// starterTier is a tier saved for the account that is still the free or
+// starter plan, not one TIER_PLANS already calls paid. free-tier (and
+// legacy-tier, the same plan on the Antigravity route) and a name that
+// says Starter or Free ("Antigravity Starter Quota") are that plan.
+function starterTier(tier, name) {
+  if (!tier || Object.hasOwn(TIER_PLANS, tier)) return false
+  if (/(?:^|-)(?:free|legacy|starter)(?:-tier)?$/i.test(tier)) return true
+  const given = tierNameOf(name) ?? ""
+  return /\b(?:starter|free)\b/i.test(given)
+}
+
 // servedIneligible words a usage read's eligibility refusal again for an
 // account agy acp named a tier for (its chats are served): magpie reads
 // its quota only through agy's usage command, never agy acp or agy's TUI
@@ -13842,7 +14620,17 @@ function readUsageOf(home, email = "", printOnly = false, asked = false, renew =
     // windows map its own models even when usage runs before models().
     const agy = findAgy()
     if (agy) useAgyPath(agy)
-    const result = withServedNote(withPlan(await read({ printOnly, asked, renew, usageCmdOnly })))
+    // agy usage names no plan, so the badge is the tier models.json kept.
+    // A quota refresh does not start agy acp (plugins#1824), and an upgrade
+    // to Pro then shows Claude & GPT while the badge stays on the free tier
+    // ("Antigravity Starter Quota", plugins#2664). A refresh the user asked
+    // for asks agy acp once when those disagree. magpie's ten-minute poll
+    // does not, and a tier already paid is not asked.
+    const readResult = await read({ printOnly, asked, renew, usageCmdOnly })
+    if (asked && !usageCmdOnly && agy && starterTier(ms().acpTier, ms().acpTierName) && paidPools(readResult)) {
+      await askOfferOnce(agy)
+    }
+    const result = withServedNote(withPlan(readResult))
     if (email && !result.error && !result.notRead && toldNotHeld.delete(email.toLowerCase()) && result.signIn === "kept") {
       return { ...result, signIn: "renewed" }
     }
@@ -13930,12 +14718,12 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
           const agy = findAgy()
           return agy !== null && !(await outdatedAgy(agy))
         },
-        install: async ({ signal } = {}) => {
+        install: async ({ signal, progress } = {}) => {
           const found = findAgy()
           if (found) {
-            await freshenAgy(found, { signal, copy: !namedAgy(found) })
+            await freshenAgy(found, { signal, copy: !namedAgy(found), progress })
           } else {
-            await installAgy({ signal })
+            await installAgy({ signal, progress })
           }
           if (!findAgy()) throw new Error("agy was installed, but the plugin can't run it")
         },
@@ -14240,6 +15028,7 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
               // tools the steered prompt names as callable now (grown mid-turn)
               let grownTools = null
               const begin = (proc, history, extraAnswered) => beginTurn(proc, history, body, callerWorkDir, model, selection, extraAnswered ?? answeredIds, grownTools)
+              let acquireKey = convKey
               const retryFresh = () => inAccount(home, async () => {
                 forgetStoredSignIn()
                 const fresh = await storedSignIn({ fresh: true })
@@ -14249,7 +15038,7 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
                 if (spare) await spare.stop().catch(() => {})
                 return acquireProc(
                   agy,
-                  convKey,
+                  acquireKey,
                   { ...acquireOpts, dropReason: "auth_retry" },
                   isFresh,
                   true,
@@ -14260,7 +15049,12 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
               if (resultBlocks.length && !sideQuestion) {
                 const matches = matchToolResults(body, resultBlocks, sessionScope)
                 const found = matches.filter((item) => item.match)
-                if (found.length) {
+                const cancelled = found.every(item => item.match.turn.cancelRequested)
+                  ? cancelledToolHolder(convKey, acquireOpts, resultBlocks) : null
+                if (cancelled && found.every(item => item.match.proc === cancelled)) {
+                  acquireKey = cancelled.convKey
+                  if (acquireKey !== convKey) acquireOpts.legacyConvKey = ""
+                } else if (found.length) {
                   if (found.length !== matches.length) {
                     return jsonError(409, "agy bridge: some tool results do not belong to the active response")
                   }
@@ -14272,6 +15066,8 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
                   if (proc.turn !== turn) return jsonError(409, "agy bridge: the tool response has already completed")
                   if (turn.attached) throw new BusyError("agy bridge: this conversation already has an active response")
                   if (turn.steering) throw new BusyError("agy bridge: this conversation is already steering this tool turn")
+                  acquireKey = proc.convKey
+                  if (acquireKey !== convKey) acquireOpts.legacyConvKey = ""
                   // Notices appended by inspectToolTurn belong in call.result for
                   // agy, while duplicate checks compare the raw tool_result (#1475).
                   const rawResults = matches.map(({ block, match }) => {
@@ -14362,7 +15158,7 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
                   // message in its place (plugins#1644): cancelled, the session
                   // goes on.
                   const droppedStep = !prefillAfterResults && !historyMatches
-                    ? await keepDroppedStep({ convKey, proc, turn, messages: body.messages, acquireOpts })
+                    ? await keepDroppedStep({ convKey: proc.convKey, proc, turn, messages: body.messages, acquireOpts })
                     : null
                   if (droppedStep === "kept") {
                     keptSession = true
@@ -14420,7 +15216,7 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
                     // the same session, resumed at the rows it shares with
                     // the client, instead of a new one (parkRebase)
                     const rebaseRows = dropReason === "prefill" ? null
-                      : parkRebase(proc, turn, body.messages, dropHistory, acquireOpts, convKey)
+                      : parkRebase(proc, turn, body.messages, dropHistory, acquireOpts, proc.convKey)
                     dropFromPool(proc)
                     if (rebaseRows) {
                       acquireOpts.rebase = true
@@ -14454,11 +15250,11 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
                     return streamResponse(proc, turn, body, init.signal, toolResultStep, retryFresh)
                   }
                 }
-                const held = pool.get(convKey)
+                const held = pool.get(acquireKey)
                 // results under ids the client renamed reach no live call, the
                 // step it dropped after them included (plugins#1644)
                 const droppedStep = !found.length && !prefillAfterResults && held?.turn && !held.turn.cancelRequested
-                  ? await keepDroppedStep({ convKey, proc: held, turn: held.turn, messages: body.messages, acquireOpts })
+                  ? await keepDroppedStep({ convKey: acquireKey, proc: held, turn: held.turn, messages: body.messages, acquireOpts })
                   : null
                 if (droppedStep === "kept") {
                   keptSession = true
@@ -14488,9 +15284,13 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
                     logBridgeEvent(held, held.turn, "replay_refused", problem, acquireOpts)
                     throw new ConflictError("agy bridge: incomplete tool history. Stop resending it; continue from the last self-consistent message.", "tool_history_incomplete")
                   }
-                  const recovery = await recoverStaleTurn({ agy, convKey, proc: held, turn: held.turn,
+                  const recovery = await recoverStaleTurn({ agy, convKey: acquireKey, proc: held, turn: held.turn,
                     body, resultBlocks, acquireOpts, isFresh, begin })
-                  if (recovery.kind === "replayed") return streamResponse(recovery.proc, recovery.turn, body, init.signal, null, retryFresh)
+                  if (recovery.kind === "replayed") {
+                    acquireKey = recovery.proc.convKey
+                    if (acquireKey !== convKey) acquireOpts.legacyConvKey = ""
+                    return streamResponse(recovery.proc, recovery.turn, body, init.signal, null, retryFresh)
+                  }
                   if (recovery.kind === "active") {
                     throw new BusyError(recovery.reason === "steering"
                       ? "agy bridge: this conversation is already steering this tool turn"
@@ -14513,12 +15313,14 @@ export const AntigravityBridgePlugin = async (input = {}, pluginOptions = {}) =>
               if (acquireOpts.resumeStep) acquireOpts.stepCallsHash = stepCallHash(resultBlocks.map((block) => block.tool_use_id))
               const { proc, turn } = await acquireProc(
                 agy,
-                convKey,
+                acquireKey,
                 acquireOpts,
                 isFresh,
                 sideQuestion,
                 begin,
               )
+              acquireKey = proc.convKey
+              if (acquireKey !== convKey) acquireOpts.legacyConvKey = ""
               return streamResponse(proc, turn, body, init.signal, null, retryFresh)
             } catch (error) {
               return jsonError(error.statusCode ?? 502, error.message, error.code, { noRetry: error.noRetry })
@@ -14698,7 +15500,7 @@ function classifyAgyFailure(detail) {
     )
     const resetMatch = QUOTA_RESET_RE.exec(text)?.[0]
     const msg = line
-      ? `agy bridge: Antigravity quota reached: ${line}`
+      ? thirdPartyWhy(`agy bridge: Antigravity quota reached: ${line}`, line)
       : resetMatch
         ? `agy bridge: Antigravity quota or rate limit reached (${resetMatch})`
         : "agy bridge: Antigravity quota or rate limit reached (429)"

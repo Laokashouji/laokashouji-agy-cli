@@ -2,7 +2,7 @@
 
 这是 Magpie 社区插件 agy-cli（`@magpie-community/opencode-agy-cli-auth`）的修改版，代码来自 [magpie-community/plugins](https://github.com/magpie-community/plugins) 的 `packages/agy-cli` 目录，额外包含以下修复：
 
-- Claude Code 使用原 agy 会话生成的摘要继续对话时，首次沿用该会话。若再次压缩时 agy 自身窗口尚未明显缩小，则新开会话。其他客户端自行折叠历史时，沿用上游的窗口过满和连续压缩保护。
+- Claude Code 使用原 agy 会话生成的摘要继续对话时，首次沿用该会话。若再次压缩时 agy 自身窗口尚未明显缩小，则新开会话。其他客户端自行折叠历史时，沿用上游的保护：窗口过满、连续压缩，或实测窗口已达 65,536 tokens 且折叠后的历史连同系统指令估算不足该窗口一半时，新开会话。
 - 上游自 `0.1.200` 起用 SQLite 记录的实测窗口估算后续工具步。Fork 也使用单次模型调用返回的精确用量校准窗口，并在 Claude Code 压缩后按新历史重新计算后续增量。
 - 对话中途切换工作目录（如 Claude Code 执行裸 `cd` 导致 `x-magpie-work-dir` 变化）时，继续沿用原来的 agy 会话，不再销毁会话并截断历史。
 - SQLite 步级用量（`gen_metadata`）在同次生成拆出带文本/思考的后续工具响应、agy 内部压缩使 ACP 累计大于库内记录，或已验证可用库出现单轮瞬态回退时，不再永久关闭进程级读取；已回退估算时若 `end_turn` 窗口显著缩水则同步下调 `contextAnchor`。

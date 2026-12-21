@@ -466,6 +466,66 @@ test("499 abort mid-generation after tool_result keeps live session (separate an
   }
 })
 
+test("a cancelled branch continues after its tool result without disturbing a streaming primary", async () => {
+  await withKit({}, async (kit) => {
+    const started = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    kit.prompts.push(async agent => {
+      await agent.text("base reply")
+      return { stopReason: "end_turn" }
+    }, async agent => {
+      started.resolve()
+      await release.promise
+      await agent.text("primary finished")
+      return { stopReason: "end_turn" }
+    }, async agent => {
+      agent.update({ sessionUpdate: "tool_call", toolCallId: "branch-read", status: "in_progress" })
+      await agent.tool("Read", { path: "/branch" })
+      agent.update({ sessionUpdate: "tool_call_update", toolCallId: "branch-read", status: "completed" })
+      await agent.text("partial branch reply")
+      await agent.waitCancel()
+      return { stopReason: "cancelled" }
+    })
+    kit.defaultPrompt = async agent => {
+      await agent.text("branch continued")
+      return { stopReason: "end_turn" }
+    }
+    const body = baseBody({ tools: [READ_TOOL], messages: [{ role: "user", content: "shared opening" }] })
+    const base = await readSse(await kit.request(body))
+    const shared = [...body.messages, { role: "assistant", content: base.content }]
+    const primary = kit.request({ ...body, messages: [...shared, { role: "user", content: "primary turn" }] })
+    try {
+      await started.promise
+      const branch = { ...body, messages: [...shared, { role: "user", content: "branch turn" }] }
+      const call = await readSse(await kit.request(branch))
+      assert.equal(call.stopReason, "tool_use")
+      const answered = continueWithToolResults(branch, call, () => "branch file contents")
+      const abort = new AbortController()
+      const response = await kit.request(answered, { signal: abort.signal })
+      const reader = response.body.getReader()
+      for (;;) {
+        const { done, value } = await reader.read()
+        assert.equal(done, false)
+        if (new TextDecoder().decode(value).includes("partial branch reply")) break
+      }
+      abort.abort()
+      await reader.cancel().catch(() => {})
+      const follow = { ...answered, messages: [...answered.messages.slice(0, -1), {
+        role: "user", content: [...answered.messages.at(-1).content, { type: "text", text: "report status" }],
+      }] }
+      const next = await kit.request(follow)
+      assert.equal(next.status, 200)
+      assert.equal((await readSse(next)).stopReason, "end_turn")
+      assert.equal(kit.acpSpawns.length, 2)
+      assert.match(prompts(kit).at(-1), /report status/)
+      assert.ok(!prompts(kit).at(-1).includes("branch file contents"))
+    } finally {
+      release.resolve()
+      assert.equal((await readSse(await primary)).stopReason, "end_turn")
+    }
+  })
+})
+
 test("499 abort during /compact fork does not wedge follow-up turn with thinking block 400", async () => {
   const COMPACT = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n" +
     "Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests."

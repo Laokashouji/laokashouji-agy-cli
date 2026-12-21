@@ -137,6 +137,48 @@ test("follow-up user turn after x-magpie-work-dir change reuses the live session
   })
 })
 
+test("a branch that changes directory continues its own session while the primary is streaming", async () => {
+  await withKit({}, async (kit) => {
+    const dirA = dirHeaders(makeDir(kit, "branch-a"))
+    const dirB = dirHeaders(makeDir(kit, "branch-b"))
+    const started = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    const prompts = []
+    kit.defaultPrompt = async (agent) => {
+      const text = agent.prompt.map(part => part.text || "").join("")
+      prompts.push({ session: agent.sessionId, text })
+      if (text.includes("hold primary")) {
+        started.resolve()
+        await release.promise
+      }
+      await agent.text("done")
+      return { stopReason: "end_turn", usage: USAGE }
+    }
+
+    const seed = [{ role: "user", content: "shared opening" }]
+    const opening = await readSse(await kit.request(baseBody({ messages: seed }), dirA))
+    const history = [...seed, { role: "assistant", content: opening.content }]
+    const primary = kit.request(baseBody({ messages: [...history, { role: "user", content: "hold primary" }] }), dirA)
+    try {
+      await started.promise
+      const branch = [...history, { role: "user", content: "branch opening" }]
+      const answer = await readSse(await kit.request(baseBody({ messages: branch }), dirA))
+      assert.equal(answer.stopReason, "end_turn")
+      const branchSession = prompts.at(-1).session
+      assert.notEqual(branchSession, prompts[0].session)
+      const follow = [...branch, { role: "assistant", content: answer.content }, { role: "user", content: "after cd" }]
+      const next = await readSse(await kit.request(baseBody({ messages: follow }), dirB))
+      assert.equal(next.stopReason, "end_turn")
+      assert.equal(prompts.at(-1).session, branchSession)
+      assert.ok(!prompts.at(-1).text.includes("branch opening"))
+      assert.equal(kit.acpSpawns.length, 2)
+    } finally {
+      release.resolve()
+      assert.equal((await readSse(await primary)).stopReason, "end_turn")
+    }
+  })
+})
+
 test("steered tool turn with changed x-magpie-work-dir steers in the live session", async () => {
   await withKit({}, async (kit, stderr) => {
     const dirA = makeDir(kit, "steer-a")

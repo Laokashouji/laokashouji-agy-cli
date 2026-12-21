@@ -44,7 +44,9 @@ token 一旦超过窗口减去模型输出上限后的一半（Gemini 4 Neon 是
 plugins#2490；之前 agy 的会话保留所有被折叠的轮次，在 85% 时折叠的客户端每一轮都会再折叠）。
 工具回合中途减少消息数的折叠、支持 `session/resume` 时的 rebase 恢复，以及连续两轮紧接着
 再次折叠（例如自定义了更低阈值的客户端）同样会开新会话，而原地清空旧工具结果（`#2205`）仍
-保持原会话（0.1.260）。
+保持原会话（0.1.260）。会话超过 65,536 token、而客户端折叠后留下的对话不到它的一半时，不管客户端
+自己的窗口多大，折叠也会开新会话：Pi 在 400k 窗口下压缩到 28,702 token，原会话下一次回答仍从缓存
+读了 198,994，而 Gemini 4 Hydrogen 窗口的一半是 491,520（0.1.265，plugins#2699）。
 
 ## 这是什么
 
@@ -101,6 +103,7 @@ agy 连接 `--ide-mcp-port` 时会运行 `nc 127.0.0.1 <端口>`。插件在 agy
 - 工具桥接依赖 agy 调用 `nc` 的方式。插件要求 agy 1.5.19 或更新版本，握手报告更低版本时会报错并提示升级。
 - 这个 `nc` 只对插件启动的 agy 进程生效，但对这些进程来说，它替换了 agy 运行的所有 `nc`。
 - 这个 `nc` 写在临时目录（`TMPDIR`，否则 `/tmp`）下一个只属于本进程的新文件夹里。临时目录挂载为 `noexec`（加固过的 `/tmp`、Docker 的 `--tmpfs`）时 agy 运行不了它，插件就改写到自己的数据目录（`$XDG_DATA_HOME/magpie-agy-cli`，否则 `~/.local/share/magpie-agy-cli`），再不行写到状态目录（`$XDG_STATE_HOME/agy-bridge`，否则 `~/.local/state/agy-bridge`）。哪里都运行不了时，带工具的请求立刻以 501 `tools_not_loaded` 失败并说明原因，不带工具的请求照常回答；把 `TMPDIR` 设为允许执行程序的目录再启动 magpie 即可（#2135）。
+- agy 1.6 只在一个进程第一次开会话时启动一次工具服务，最多等 15 秒；没等到就在日志里写 `Failed to preload the ide-tools MCP server`，之后这个 agy 再也拿不到客户端的工具。插件看到这行（或自己等满 `AGY_BRIDGE_TOOL_LIST_WAIT_MS`，默认 20 秒）就换一个新的 agy 重开会话，最多再试两次；都不行才以 502 `tools_not_loaded` 失败并说明原因。
 - 客户端的每个工具都带 `_meta: {"antigravity/alwaysLoad": true}` 列出。不带的话，agy 会把较大的工具改为按需加载，不放进模型的函数列表，模型就用不到它们（#989）。
 - 模型一次请求多个工具时，agy 也是一个一个发出的：每个桥接工具调用前，agy 都会先跑一遍自己的安全检查（`sir_flash_lite`，约 1.3–2.6 秒），等上一个工具的结果回来才发下一个。所以客户端看到的是一连串只带一个 `tool_use` 的回复（用量里记成 0 token 的请求），每多一个工具多等约 2 秒。这是 agy 自己的行为，插件这边没有开关能改；插件也不会把工具改成 agy 内置工具的名字来绕过这个检查（#1193）。
 
@@ -122,7 +125,9 @@ agy 连接 `--ide-mcp-port` 时会运行 `nc 127.0.0.1 <端口>`。插件在 agy
 - **流式输出与思考摘要**：思考摘要以 `thinking` 块返回，设置 `AGY_BRIDGE_THINKING=0` 可关闭。
 - **图片输入**：支持内联 base64 的 PNG、JPEG、GIF、WebP。需要 agy 1.5.0 或更新版本，
   因为图片能力要由 ACP 服务端声明。工具返回的图片（如 `read` 读到的截图）也作为提示里的
-  图片交给 agy：走 MCP 的话，agy 会把它存成文件，模型看不到。
+  图片交给 agy：走 MCP 的话，agy 会把它存成文件，模型看不到。agy 一次提示最多收 30 MiB 图片（按解码后
+  的大小），所以提示只带最新一条消息的全部图片，以及更早图片里最新的三张（合计 4 MiB 以内），总量
+  控制在上限的 80% 以内；更早的每张换成一行说明（0.1.266）。
 - **视频与音频输入**（Gemini 型号）：支持内联 base64。agy 的 ACP 提示带不了这两种，所以
   每个都写到会话目录的 `attachments/<sha256>.<扩展名>`，再请模型用 agy 自己的 `view_file`
   读取，Gemini 由此拿到画面和声音。只有带着视频或音频的对话才有 `view_file`，其余时候
@@ -182,7 +187,7 @@ agy 连接 `--ide-mcp-port` 时会运行 `nc 127.0.0.1 <端口>`。插件在 agy
   搜索返回错误并说明是哪一种（0.1.160 起）。agy 没有搜索、而是以它自己的提示结束这一轮时，错误带上提示对应的
   状态：额度或 AI 积分用完为 429（agy 给出恢复时间时作为 `retryAfter`），未登录为 401，账号被停用、待验证或
   被拒绝为 403，繁忙为 503。遇到 401、403、429 时，Magpie 会让这个账号暂停搜索，改用下一个账号（0.1.170 起）。
-- **额度查看**：在 Magpie 里查看 agy 订阅的用量窗口。每个模型的窗口（它所在额度池用得最多的那个）也是 Magpie 路由给这个模型排账号的依据：路由组按剩余额度排它，额度池用完的模型会让给下一个成员。agy 的 `/usage` 报告不带账号套餐；套餐取自 agy acp 开会话时报的档位（g1-ultra-tier 和 g1-ultra-lite-tier 为 Google AI Ultra，g1-pro-tier 为 Google AI Pro；agy acp 给的名字是套餐名加后缀时（如试用或赠送账号的「Google AI Pro · Trial」）保留这个名字（0.1.251 起）；其他档位用 agy acp 给它的名字），所以一个账号升级后，从 Antigravity 插件搬来时记下的旧套餐会换成新的（0.1.208；其他档位自 0.1.235）。没有名字的档位不显示套餐。
+- **额度查看**：在 Magpie 里查看 agy 订阅的用量窗口。每个模型的窗口（它所在额度池用得最多的那个）也是 Magpie 路由给这个模型排账号的依据：路由组按剩余额度排它，额度池用完的模型会让给下一个成员。agy 列出、但没有哪个池子点名的模型（Gemini 4 Neon）算进列出同一家模型的那个池子（0.1.268 起）。agy 的 `/usage` 报告不带账号套餐；套餐取自 agy acp 开会话时报的档位（g1-ultra-tier 和 g1-ultra-lite-tier 为 Google AI Ultra，g1-pro-tier 为 Google AI Pro；agy acp 给的名字是套餐名加后缀时（如试用或赠送账号的「Google AI Pro · Trial」）保留这个名字（0.1.251 起）；其他档位用 agy acp 给它的名字），所以一个账号升级后，从 Antigravity 插件搬来时记下的旧套餐会换成新的（0.1.208；其他档位自 0.1.235）。没有名字的档位不显示套餐。
 
 ## 助手预填（assistant prefill）
 
@@ -373,6 +378,7 @@ macOS 上，以 LaunchDaemon 方式运行的 Magpie 不在你的登录会话里�
 | `AGY_BRIDGE_IDLE_REUSE` | 开启 | 设为 `0` 则每个新对话都另起 agy，不用空闲的 |
 | `AGY_BRIDGE_OWED_CARRY` | 开启 | 一轮里 agy 跑了、却没有算进这一轮任何一条回复的用量（客户端先走了，或者它的 agy 停了），会算到同一账号、同一模型的下一条回复上，那条回复可能属于另一个对话或另一个网关密钥。按请求单独计费时设为 `0`：这部分用量只写进日志（bridge 的 `model_usage` 行），不算到任何回复上 |
 | `AGY_BRIDGE_SPARE` | 开启 | 每个账号预先启动一个备用 agy（只启动、不建会话，不发任何请求），新对话直接用它，省掉 agy 的启动时间；设为 `0` 关闭 |
+| `AGY_BRIDGE_SHIM` | 自动 | Windows 上 agy 通过本插件自建的 `nc.exe` 连接桥接；杀毒软件把它当成 Netcat 隔离时，设为 `cmd` 改用 `nc.cmd`，不再构建 `nc.exe`。刚构建就被删掉时插件会自动停止构建 7 天（记在 `%TEMP%\agy-bridge-ncheld`，删掉它可立即重试） |
 | `AGY_BRIDGE_STATELESS_REUSE` | 开启 | 不流式、不带工具、只有一条消息的请求（识图、起标题），在已答完一个这类请求的空闲 agy 里新开会话，省掉 agy 首次建会话的几秒；那条旧对话再有下一轮时重放历史。同一个不带工具的开头再次发来（流式或不流式），在它自己空闲的 agy 里新开会话。设为 `0` 关闭 |
 | `AGY_BRIDGE_PRECHECK_CANCEL` | 开启 | 设为 `0` 时，安全初筛限流并改交复审后，本轮继续运行 |
 | `AGY_BRIDGE_RESUME_TTL_MS` | 21600000 | 回收后的会话可续接的时长（6 小时） |
@@ -469,6 +475,11 @@ URL、`/learn.`、`/Learn`、`` `/learn` `` 和 `/skill:learn` 在 agy 看来不
   原样再发还会被拒，所以不重试，也不记在账号头上（plugins#2249）。它点名一张 agy 解不开的图片
   （如 "invalid image/jpeg payload"）时，之后每次提示都不再带这张图，原处换成一行说明：再发一次请求
   就能不带它继续，或者把图片另存为 PNG 再发。
+  它说 "total inline media exceeds 30MB limit" 时，下一次请求会少带一些更早的图片：再发一次就能继续。
+  若是这条消息本身的图片就超了上限，没有可省的：请少发几张或发小一点的图（这种请求发出前就会被拒，
+  并指出最大的那张）。Codex 压缩对话后的那次请求里没有回答，只有它保留的用户消息（带着图片）、摘要和新消息：
+  只有摘要之后的才算这条消息的图片，摘要之前的都按更早的图片处理（0.1.270 起；之前会把保留的 17 张截图
+  都算进来，32 MB，请求发出前就被拒）。
 - **文档**：文本文档（纯文本，或 base64 的文本/JSON/XML）按文字发过去；URL 文档发的是网址，
   由模型用工具去取。直接附在消息里的 PDF 见上面的“PDF 输入”。工具读到的 PDF 会变成一条说明，
   提示模型换个方式提取文字；其他二进制文件返回 HTTP 400 并说明原因。
@@ -497,6 +508,12 @@ URL、`/learn.`、`/Learn`、`` `/learn` `` 和 `/skill:learn` 在 agy 看来不
   or wait for your limit to reset. Resets in 4h46m34s."，同样结束本轮（0.1.253 起，plugins#2371，
   yowynn 报告）。窗口长度可能变，所以按 "⚠ N-hour … usage limit reached" 这个形状认，而且必须
   单独成行、后面没有别的内容；模型自己的话里提到 usage limit 不算。
+  agy 1.6.0 的套餐额度结尾 "⚠ You've reached your Google AI Ultra quota limit. Resets 4:26 AM."
+  和 "⚠ You've reached your Google AI Pro quota limit. Resets Dec 20 at 4:34 AM." 也一样结束本轮
+  （0.1.269 起，plugins#2730）：重置时间按本机时间读，当天已过的钟点算明天；下面跟着的
+  "Add AI credits:" 链接和 Error ID 不进报错。和 agy-tui 一样，报错末尾带上
+  "(individual quota reached)"（5 小时结尾带 "(third-party quota reached)"），0.1.6659 之前的
+  magpie 据此只让这个模型歇着，而不是整个 Google 账号。
   结尾是 "⚠ Our servers are experiencing high traffic right now …"（Google 这个模型暂时没有
   余量，agy 的重试也都碰上了 503）时，按 `overloaded_error`（非流式为 HTTP 503）结束本轮，
   不让账号歇着，magpie 会再试或改问别处。（由 ifccod 发现并移植自他的补丁。）
