@@ -174,7 +174,12 @@ MCP server. The control port listens on loopback only, with a token per process.
   run as a request runs it (telemetry off, no default customizations). Until
   agy has said, only Gemini is listed. What agy listed and offered, and the
   account's tier, are kept in `models.json` beside the session state file and
-  served as they are after a restart, without asking agy again.
+  served as they are after a restart, without asking agy again. Magpie hosts
+  supporting local relisting recompute model metadata (context limits and
+  input capabilities) from that cache after a plugin update, without
+  starting agy, reading the keyring, renewing or copying a sign-in. A missing
+  or invalid cache, or an ambiguous native account, keeps the host's prior
+  list. An explicit refresh still asks agy.
   Models and thinking levels can be switched mid-conversation without losing
   history.
   `agy models` runs with `--settings '{"modelProvider":""}'`, so a
@@ -316,6 +321,11 @@ MCP server. The control port listens on loopback only, with a token per process.
   suffix, such as a trial or promotional account's "Google AI Pro · Trial", which
   it keeps; any other tier has the name agy acp gives it), so an account that changed plan shows its new one. A tier with
   no name shows no plan.
+- **Plan at sign-in**: Google sign-in and account file imports include
+  `metadata.plan` when the account's tier is known. They use the existing
+  ACP model check and make no extra usage request. If the tier is missing
+  or arrives after sign-in, the field is omitted. A later usage read can
+  report the plan once the tier is available.
 
 ## Assistant prefill
 
@@ -403,7 +413,11 @@ After installing, sign in from Magpie; no terminal needed.
    agy home of its own (under `~/.local/state/agy-bridge/accounts/`),
    and agy keeps its sign-in in a file there, leaving the account in the
    system keyring as it is. Each account has its own row and its own usage,
-   and is switched and rotated like any provider's accounts.
+   and is switched and rotated like any provider's accounts. On Magpie
+   hosts that support parallel sign-ins, by default up to eight "Add another Google
+   account" links can wait for a code at once. Each code or cancellation
+   applies only to its link. The shared keyring still takes one sign-in
+   at a time.
    agy itself holds one Google account. So that the account agy holds now
    keeps working after agy is signed in to another (in a terminal, say), the
    plugin keeps a copy of its sign-in, as agy stored it, in a home of its own
@@ -424,7 +438,13 @@ After installing, sign in from Magpie; no terminal needed.
    agy-cli's Import accounts from a file…, which takes that plugin's sign-in or
    agy's own token file. They are Antigravity's own Google sign-ins: each gets
    an agy home of its own and is added once agy signs in with it, and the
-   credential goes nowhere else.
+   credential goes nowhere else. File imports share a limit of four concurrent
+   account checks by default. Independent requests can run together, each
+   through its own proxy. For different proxies, send separate requests.
+   A batch sharing an email or refresh token with an active batch waits
+   until that batch finishes. Within a batch, duplicate refresh tokens are
+   removed, attempts for one email run in order and reuse the first success,
+   and results follow input order.
 2. Refer to models as `agy-cli/<model>`. When agy lists separate model IDs
    for different thinking levels, they are grouped here as variants of one model,
    and each request is mapped back to the matching agy ID.
@@ -609,7 +629,10 @@ The plugin gets these from magpie's own process, so set them before magpie start
 | `AGY_BRIDGE_STORED_SIGNIN` | unset | `skip` stops the plugin from reading agy's stored sign-in |
 | `AGY_BRIDGE_USAGE_RENEW` | off (follows UI switch) | Override the "Renew sign-in for background reads" switch: `1` forces on, `0` forces off |
 | `AGY_BRIDGE_MCP_TRACE` | unset | Writes MCP channel traffic to the given file; for debugging only |
+| `AGY_CLI_IMPORT_CONCURRENCY` | 4 | Concurrent account checks across all file imports in one plugin host. Set a positive integer in Magpie's environment before startup. Invalid values use the default. |
+| `AGY_CLI_OAUTH_CONCURRENCY` | 8 | Concurrent “Add another Google account” sign-ins in one plugin host. Set a positive integer before startup. Invalid values use the default. Shared-keyring sign-in remains exclusive. |
 | `AGY_CLI_DISABLE_AUTO_UPDATE` | `true` for the plugin's agy processes | agy's own variable. When you set it, agy gets your value; see "Requirements" |
+| `AGY_CLI_AUTO_COMPACT_OVERRIDE` | `100%` for the plugin's agy processes | Follows agy-tui: let the client compact against the native context window. Neon and Helium list 1,048,576 tokens, with their 65,536 output limit unchanged; this window was verified in agy 1.6.1+ ACP reports. Explicit values are passed through (agy interprets custom thresholds); an empty value restores the server-default threshold and lists Neon and Helium at 524,288. Does not change the environment of standalone agy runs |
 | `AGY_BRIDGE_PREFILL` | on | Set to `0` to restore the stock 400 reject for assistant prefill tails; see "Assistant prefill" |
 | `AGY_BRIDGE_PREFILL_CARRIER_NOTE` | English system note | The note line rendered before a prefill fragment (sent to the model) |
 | `AGY_BRIDGE_NATIVE_SEARCH` | on | Set to `0` so a client's `web_search` is no longer answered by agy's `search_web`; see "Native web search" |
@@ -770,6 +793,10 @@ without it. Paths, URLs, `/learn.`, `/Learn`, `` `/learn` `` and
   reported by yowynn). Its window may change, so it is matched by its shape,
   "⚠ N-hour … usage limit reached", as a line of its own that nothing
   follows; the model's own words about a usage limit are not.
+  A Google Workspace seat's (Gemini Teams Premium), "⚠ Your usage limit has
+  been reached. Contact your administrator to enable overages.", ends the
+  turn the same way (0.1.281, plugins#2857, reported by eveccc2010tw). It
+  names no reset, so the error has none.
   The "⚠ Our servers are experiencing high traffic right now …" ending
   (Google has no capacity for the model now, and agy's own retries met the
   same 503) ends the turn as `overloaded_error` (HTTP 503 without
@@ -803,8 +830,10 @@ without it. Paths, URLs, `/learn.`, `/Learn`, `` `/learn` `` and
   finished. The plugin doesn't hand such an ending over as the reply: it asks
   once more in the same session, where the model still has the whole context.
   Still empty, the turn ends with an error, so magpie asks the next account,
-  and the client sending the request again continues in that session. An
-  empty ending with no thinking either is returned as it is.
+  and the client sending the request again continues in that session. A turn
+  that ends with nothing at all (no text, thinking, tool call, or search or
+  fetch result) is handled the same way. A silent ending after the client was
+  given a tool call, or a search's or fetch's results, is returned as it is.
 - **HTTP 409 saying tool results do not match the history**: usually the client
   rewrote the history or tool IDs mid-conversation. When the plugin can work out
   the correct match it rebuilds the session; when it cannot, it refuses rather

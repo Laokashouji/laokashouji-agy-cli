@@ -12,7 +12,7 @@
 
 上游自 `0.1.145` 起已原生支持 `ToolSearch` 动态新增工具时在同一会话提交结果、重新加载工具并继续。fork 保留了工具重新加载失败时回退的回归测试。
 
-上游自 `0.1.252` 起按 524,288 tokens 计算 Gemini 4 Neon 的上下文窗口和历史回放预算。Fork 已移除旧的 1M 配置，保留四档 effort 和 `[1m]` 别名的回归测试。
+上游自 `0.1.277` 起将 Gemini 4 Neon 的默认上下文窗口恢复为 1,048,576 tokens，`0.1.278` 起 Gemini Helium 沿用相同规则。显式将 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 设为空字符串或纯空白时，窗口回到 524,288 tokens。历史回放预算随窗口调整。Fork 保留 Neon 四档 effort 和 `[1m]` 别名的回归测试。
 
 ## 安装
 

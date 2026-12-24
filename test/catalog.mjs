@@ -209,6 +209,9 @@ test("a printOnly usage read runs agy -p /usage alone, never agy acp or agy's TU
   const a = { type: "oauth", key: "agy", metadata: { email: "a@example.com" } }
   const net = noFetch()
   try {
+    // agy's TUI is read in a terminal of Bun's (usage.mjs terminalSpawn):
+    // under node --test, and on Windows, no read goes on to it (plugins#2868)
+    const canFallBack = process.platform !== "win32" && typeof globalThis.Bun?.Terminal === "function"
     for (const printOnly of [true, false]) {
       const runs = []
       const options = { platform: "darwin", storedSignIn: keyring, modelsBehavior: DYNAMIC_OK }
@@ -224,7 +227,8 @@ test("a printOnly usage read runs agy -p /usage alone, never agy acp or agy's TU
         assert.deepEqual(runs.filter(r => r !== "--help"), ["--version", "-p"])
         const acp = kit.acpSpawns.filter(s => !s.args.includes("--help")).length
         if (printOnly) assert.equal(acp, 0, "a printOnly read started agy acp")
-        else assert.ok(acp > 0, "the read that may fall back never started agy acp: this test proves nothing")
+        else if (canFallBack) assert.ok(acp > 0, "the read that may fall back never started agy acp: this test proves nothing")
+        else assert.equal(acp, 0, "agy acp started where agy's TUI can't be read")
         await settle(kit)
       })
     }
@@ -896,7 +900,7 @@ test("服务端换了开放的型号，下一个请求的会话一说目录就�
     assert.equal(parsed.error, null, JSON.stringify(parsed.error))
     const after = await kit.models()
     for (const id of ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5", "claude-sonnet-5-5"]) assert.ok(after[id], `会话说了以后应列出 ${id}`)
-    assert.deepEqual(JSON.parse(JSON.stringify(after["gemini-4-neon"]?.limit ?? null)), { context: 524288, output: 65536 })
+    assert.deepEqual(JSON.parse(JSON.stringify(after["gemini-4-neon"]?.limit ?? null)), { context: 1048576, output: 65536 })
     assert.equal(after["claude-sonnet-4-6"], undefined, "不应再列出已不开放的型号")
     assert.equal(after["claude-opus-4-6-thinking"], undefined, "不应再列出已不开放的型号")
     assert.equal(after["gemini-3.1-flash-image"]?.capabilities?.output?.text, false, "图片模型仍不应是聊天型号")
@@ -1460,7 +1464,7 @@ test("Gemini 4 Carbon（Ultra）：会话开放就列出，limit 是 Antigravity
   })
 })
 
-test("Gemini 4 Neon：会话开放就列出，limit 是 512K/65536 且保留四档 effort", async () => {
+test("Gemini 4 Neon：默认 1M 和显式留空的 512K 窗口都保留四档 effort", async () => {
   const neonRows = [
     ["gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"],
     ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
@@ -1468,17 +1472,65 @@ test("Gemini 4 Neon：会话开放就列出，limit 是 512K/65536 且保留四�
     ["gemini-4-neon-low", "Gemini 4 Neon (Low)"],
   ]
   const rows = [...BASE_MODEL_ROWS, ...neonRows]
-  await withKit({ modelsBehavior: { stdout: modelsOutput(rows) }, offeredModels: [
-    ...neonRows,
-    ["gemini-4-argon-high", "Gemini 4 Argon (High)"],
-  ] }, async (kit) => {
-    await kit.models()
-    await settle(kit)
-    const after = await kit.models()
-    assert.ok(after["gemini-4-neon"], "Neon 应列出")
-    assert.deepEqual(JSON.parse(JSON.stringify(after["gemini-4-neon"].limit)), { context: 524288, output: 65536 })
-    assert.deepEqual(Object.keys(after["gemini-4-neon"].variants ?? {}).sort(), ["high", "low", "medium", "xhigh"])
-  })
+  for (const [env, context] of [
+    [{}, 1048576],
+    [{ AGY_CLI_AUTO_COMPACT_OVERRIDE: "" }, 524288],
+  ]) {
+    await withKit({ env, modelsBehavior: { stdout: modelsOutput(rows) }, offeredModels: [
+      ...neonRows,
+      ["gemini-4-argon-high", "Gemini 4 Argon (High)"],
+    ] }, async (kit) => {
+      await kit.models()
+      await settle(kit)
+      const after = await kit.models()
+      assert.ok(after["gemini-4-neon"], "Neon 应列出")
+      assert.deepEqual(JSON.parse(JSON.stringify(after["gemini-4-neon"].limit)), { context, output: 65536 })
+      assert.deepEqual(Object.keys(after["gemini-4-neon"].variants ?? {}).sort(), ["high", "low", "medium", "xhigh"])
+    })
+  }
+})
+
+// Native agy 1.6.1 reports a 1M Neon window; the bridge's catalog and
+// spawned ACP child must agree on the default 100% compaction override.
+test("Neon and Helium list their native 1M window and pass the compaction policy to agy", async () => {
+  const rows = [
+    ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
+    ["gemini-4-neon-low", "Gemini 4 Neon (Low)"],
+    ["gemini-helium-high", "Gemini Helium (High)"],
+    ["gemini-helium-medium", "Gemini Helium (Medium)"],
+    ["gemini-helium-low", "Gemini Helium (Low)"],
+    ["gemini-helium-xhigh", "Gemini Helium (Extra)"],
+    ["gemini-4-carbon-high", "Gemini 4 Carbon (High)"],
+    ["gemini-4-carbon-low", "Gemini 4 Carbon (Low)"],
+  ]
+  for (const [env, expected, context] of [
+    [{}, "100%", 1048576],
+    [{ AGY_CLI_AUTO_COMPACT_OVERRIDE: "100%" }, "100%", 1048576],
+    [{ AGY_CLI_AUTO_COMPACT_OVERRIDE: "80%" }, "80%", 1048576],
+    [{ AGY_CLI_AUTO_COMPACT_OVERRIDE: "" }, "", 524288],
+    [{ AGY_CLI_AUTO_COMPACT_OVERRIDE: "  " }, "  ", 524288],
+  ]) {
+    await withKit({ env, agentVersion: "1.6.1", modelsBehavior: { stdout: modelsOutput(rows) }, offeredModels: rows }, async kit => {
+      await kit.refresh()
+      await settle(kit)
+      const models = await kit.models()
+      assert.deepEqual(JSON.parse(JSON.stringify(models["gemini-4-neon"].limit)), { context, output: 65536 })
+      assert.deepEqual(Object.keys(models["gemini-4-neon"].variants).sort(), ["high", "low"])
+      assert.deepEqual(JSON.parse(JSON.stringify(models["gemini-helium"].limit)), { context, output: 65536 })
+      assert.deepEqual(Object.keys(models["gemini-helium"].variants).sort(), ["high", "low", "medium", "xhigh"])
+      assert.deepEqual(JSON.parse(JSON.stringify(models["gemini-4-carbon"].limit)), { context: 1048576, output: 262144 })
+      kit.defaultPrompt = async agent => {
+        await agent.text("ok")
+        return { stopReason: "end_turn" }
+      }
+      const response = await kit.request(baseBody({ model: "agy-cli/gemini-4-neon", tools: [], messages: [{ role: "user", content: "hello" }] }))
+      assert.equal(response.status, 200)
+      await readSse(response)
+      assert.ok(kit.acpSpawns.length > 0)
+      for (const child of kit.acpSpawns) assert.equal(child.env.AGY_CLI_AUTO_COMPACT_OVERRIDE, expected)
+      assert.equal(kit.env.AGY_CLI_AUTO_COMPACT_OVERRIDE, env.AGY_CLI_AUTO_COMPACT_OVERRIDE)
+    })
+  }
 })
 
 // Orchestrator (Neon, Carbon, Argon) hands off between its planner and
@@ -2105,6 +2157,21 @@ test("刷新时 agy models 答了、agy acp 还没答，只有 Gemini 的目录�
     const listed = await kit.models()
     assertClaudeListed(listed, "问过以后的 models()")
     assert.equal(listed[FELL_BACK], undefined)
+  })
+})
+
+test("the default home's sign-in reports only the tier observed by that authorization", async () => {
+  const value = "go-keyring-base64:" + Buffer.from(JSON.stringify(signInOf("me@example.com"))).toString("base64")
+  await withKit({ platform: "darwin", storedSignIn: value, modelsBehavior: DYNAMIC_OK,
+    sessionTier: { id: "g1-pro-tier", name: "Google AI Pro · Trial" } }, async (kit) => {
+    const method = kit.plugin.auth.methods[0]
+    const first = await method.authorize()
+    // agy models still verifies the login when the next ACP probe fails.
+    kit.sessionNewError = { code: -32000, message: "No session" }
+    const second = await method.authorize()
+    assert.equal((await second.callback()).metadata.plan, undefined)
+    assert.equal((await first.callback()).metadata.plan, "Google AI Pro · Trial")
+    await warmed(kit)
   })
 })
 

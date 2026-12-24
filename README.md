@@ -115,7 +115,10 @@ agy 连接 `--ide-mcp-port` 时会运行 `nc 127.0.0.1 <端口>`。插件在 agy
   你刷新模型列表、或还没有列表时运行；agy 开放了哪些模型来自每个请求自己的会话，另外只在
   登录和刷新时用 `agy acp` 开一个会话（不发 prompt）问一次，参数和请求的一样（关遥测、
   不载默认定制）。还不知道开放了哪些时只列 Gemini。agy 列出并开放的模型和账号档位存在会话
-  状态文件旁边的 `models.json`，重启后照旧用，不再问 agy。模型和思考等级可以在会话中切换，
+  状态文件旁边的 `models.json`，重启后照旧用，不再问 agy。支持本地重列的 Magpie 在插件
+  升级后会从该缓存重新计算模型元数据（上下文上限、输入能力等），不启动 agy、不读取钥匙串、
+  不续期或复制登录信息。没有有效缓存，或无法确定原生账号归属时，保留 Magpie 已有列表；
+  主动刷新仍会询问 agy。模型和思考等级可以在会话中切换，
   历史保留。`agy models` 带 `--settings '{"modelProvider":""}'` 运行，所以
   settings.json 里的 `"modelProvider": "gemini"`（AI Studio 密钥）不影响这里的列表，
   列出的是 Google 账号的模型；AI Studio 密钥请在 Magpie 的 Providers 页加成 Google Gemini。
@@ -188,6 +191,7 @@ agy 连接 `--ide-mcp-port` 时会运行 `nc 127.0.0.1 <端口>`。插件在 agy
   状态：额度或 AI 积分用完为 429（agy 给出恢复时间时作为 `retryAfter`），未登录为 401，账号被停用、待验证或
   被拒绝为 403，繁忙为 503。遇到 401、403、429 时，Magpie 会让这个账号暂停搜索，改用下一个账号（0.1.170 起）。
 - **额度查看**：在 Magpie 里查看 agy 订阅的用量窗口。每个模型的窗口（它所在额度池用得最多的那个）也是 Magpie 路由给这个模型排账号的依据：路由组按剩余额度排它，额度池用完的模型会让给下一个成员。agy 列出、但没有哪个池子点名的模型（Gemini 4 Neon）算进列出同一家模型的那个池子（0.1.268 起）。agy 的 `/usage` 报告不带账号套餐；套餐取自 agy acp 开会话时报的档位（g1-ultra-tier 和 g1-ultra-lite-tier 为 Google AI Ultra，g1-pro-tier 为 Google AI Pro；agy acp 给的名字是套餐名加后缀时（如试用或赠送账号的「Google AI Pro · Trial」）保留这个名字（0.1.251 起）；其他档位用 agy acp 给它的名字），所以一个账号升级后，从 Antigravity 插件搬来时记下的旧套餐会换成新的（0.1.208；其他档位自 0.1.235）。没有名字的档位不显示套餐。
+- **登录时的套餐**：Google 登录和文件导入成功时，如果已识别账号档位，插件会在 `metadata.plan` 中返回套餐名称。此信息来自已有的 ACP 模型检查，不会额外查询额度。若档位未知或登录完成时尚未返回，则省略该字段。后续读取额度时仍可补充已识别的套餐。
 
 ## 助手预填（assistant prefill）
 
@@ -250,7 +254,9 @@ magpie plugin add @magpie-community/opencode-agy-cli-auth
    要再加一个 Google 账号，点 agy-cli 的 Add another account（或 Sign in），选「添加另一个
    Google 账号」。新账号有自己的 agy 主目录（`~/.local/state/agy-bridge/accounts/`
    下），它的登录保存在那个目录里的文件中，不动系统钥匙串里原来那个账号。每个账号单独一行，
-   用量分开显示，可以像其他 provider 的账号一样切换和轮换。
+   用量分开显示，可以像其他 provider 的账号一样切换和轮换。在支持并发登录的 Magpie 上，
+   默认最多可以同时发起 8 次「添加另一个 Google 账号」，分别提交授权码或取消。使用系统钥匙串的
+   登录仍然一次只能进行一个。
    这样的账号运行 agy 时 HOME 是它自己的主目录，但 mise、asdf、volta、rustup/cargo、pyenv、
    rbenv、nodenv 这些工具管理器的目录仍指向你真正的 home（或你设的 `XDG_*_HOME`）：用 mise
    等装的 agy、以及 agy 运行的这类工具照常找得到（0.1.233 起；之前会报
@@ -267,7 +273,10 @@ magpie plugin add @magpie-community/opencode-agy-cli-auth
    用过已退役的 Antigravity 插件（`antigravity`）的话，Magpie 的 Providers 页顶上会提示把那里的
    账号移过来，点 Move 即可；也可以在 agy-cli 的 Import accounts from a file… 里选那份登录记录
    或 agy 的令牌文件。它们本就是 Antigravity 自己的 Google 登录，每个账号放进自己的 agy 主目录，
-   由 agy 检查通过后才加入，凭据不会发到别处。
+   由 agy 检查通过后才加入，凭据不会发到别处。同一插件宿主内的文件导入请求共用验证名额，
+   默认最多同时验证 4 个账号。不同请求可并发执行，各用各自的代理。账号需要不同代理时，
+   请分开提交。若与正在处理的一批有相同邮箱或刷新令牌，新的一批会等它完成。每批按刷新令牌
+   去重，按输入顺序返回结果。同一邮箱按顺序验证，首次成功后复用该登录。
 2. 模型名写成 `agy-cli/<模型>`。agy 对同一模型不同思考等级给出的多个模型 ID，
    在这里会合并成一个模型的多个变体，请求时再映射回对应的 agy ID。
 3. 在客户端里选用这个模型即可。
@@ -399,7 +408,10 @@ macOS 上，以 LaunchDaemon 方式运行的 Magpie 不在你的登录会话里�
 | `AGY_BRIDGE_STORED_SIGNIN` | 未设置 | 设为 `skip` 时插件不读 agy 存的登录 |
 | `AGY_BRIDGE_USAGE_RENEW` | 关闭（跟随 UI 开关） | 覆盖「后台读取时续期登录」开关：`1` 强制开启、`0` 强制关闭 |
 | `AGY_BRIDGE_MCP_TRACE` | 未设置 | 把 MCP 通道流量写入指定文件，仅用于排查 |
+| `AGY_CLI_IMPORT_CONCURRENCY` | 4 | 同一插件宿主内所有文件导入请求共用的账号验证并发上限。启动 Magpie 前设置为正整数，无效值使用默认值。 |
+| `AGY_CLI_OAUTH_CONCURRENCY` | 8 | 同一插件宿主内「添加另一个 Google 账号」的并发上限。启动 Magpie 前设置为正整数，无效值使用默认值。共用系统钥匙串的登录仍一次只能进行一个。 |
 | `AGY_CLI_DISABLE_AUTO_UPDATE` | 插件启动的 agy 设为 `true` | agy 自己的变量。你设置了就原样传给 agy，见「环境要求」 |
+| `AGY_CLI_AUTO_COMPACT_OVERRIDE` | 插件启动的 agy 设为 `100%` | 沿用 agy-tui 的策略，让客户端按原生上下文窗口管理压缩。Neon 与 Helium 列出 1,048,576 token，输出上限仍为 65,536；agy 1.6.1+ 的 ACP 已核实上报此窗口。显式设置的值原样保留（自定义阈值仍由 agy 解释），空值恢复服务端默认压缩阈值并将 Neon 与 Helium 列为 524,288。不改变独立运行的 agy 的环境 |
 | `AGY_BRIDGE_PREFILL` | 开启 | 设为 `0` 恢复对 assistant 预填尾巴的原生 400 拒绝，见「助手预填」 |
 | `AGY_BRIDGE_PREFILL_CARRIER_NOTE` | 英文系统提示行 | 预填片段渲染时的提示行文本（发给模型） |
 | `AGY_BRIDGE_NATIVE_SEARCH` | 开启 | 设为 `0` 时客户端的 `web_search` 不再由 agy 的 `search_web` 回答，见「原生联网搜索」 |
@@ -514,6 +526,9 @@ URL、`/learn.`、`/Learn`、`` `/learn` `` 和 `/skill:learn` 在 agy 看来不
   "Add AI credits:" 链接和 Error ID 不进报错。和 agy-tui 一样，报错末尾带上
   "(individual quota reached)"（5 小时结尾带 "(third-party quota reached)"），0.1.6659 之前的
   magpie 据此只让这个模型歇着，而不是整个 Google 账号。
+  Google Workspace 席位（Gemini Teams Premium 等）的结尾 "⚠ Your usage limit has been reached.
+  Contact your administrator to enable overages." 也一样结束本轮（0.1.281 起，plugins#2857，
+  eveccc2010tw 报告）；它不带重置时间，报错里也就没有。
   结尾是 "⚠ Our servers are experiencing high traffic right now …"（Google 这个模型暂时没有
   余量，agy 的重试也都碰上了 503）时，按 `overloaded_error`（非流式为 HTTP 503）结束本轮，
   不让账号歇着，magpie 会再试或改问别处。（由 ifccod 发现并移植自他的补丁。）
@@ -532,7 +547,8 @@ URL、`/learn.`、`/Learn`、`` `/learn` `` 和 `/skill:learn` 在 agy 看来不
   "⚠ Model produced invalid output." 并重试；重试也空时，agy 以正常结束收尾。插件不把这样
   的空结尾当作回复交出去，而是在同一个会话里再问一次（模型手上还是完整的上下文）；
   还是空的话以错误结束本轮，magpie 会改问下一个账号，客户端重发同一请求也会接着这个会话。
-  一个连思考都没有的空结尾照常返回。
+  整轮什么都没有（没有正文、思考、工具调用，也没有搜索或抓取结果）的空结尾也这样处理；
+  客户端已经拿到工具调用或搜索、抓取结果之后的安静结尾照常返回。
 - **HTTP 409，提示工具结果与历史对不上**：通常是客户端在对话中途改写了历史或工具 ID。
   能确定对应关系时插件会重建会话；无法确定时直接拒绝，不做猜测。
   Hermes Agent 会把一次批量的 `tool_call({"calls": [...]})` 在自己的历史里拆成每项一次调用，
