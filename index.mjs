@@ -20,6 +20,7 @@ import { documentRefusal, documentText } from "./documents.mjs"
 import { ensureGeminiArrayItems } from "./array-items.mjs"
 import { expandToolSchema } from "./tool-schema.mjs"
 import { processExists } from "./proc.mjs"
+import { removeTempDir, sweepTempDirs } from "./tempdirs.mjs"
 import { strangersPath } from "./unc.mjs"
 import { fitTools } from "./tool-budget.mjs"
 import { cloakUser, DEFAULT_SLASH_COMMANDS, defuseSlashCommands, hint, outgoing, restoreSlashCommands, turnsAway } from "./cloak.mjs"
@@ -102,7 +103,8 @@ function detachedEvictMs() {
   return positiveTimeout(process.env.AGY_BRIDGE_DETACHED_EVICT_MS, 30_000)
 }
 function maxParked() {
-  return positiveTimeout(process.env.AGY_BRIDGE_MAX_PARKED, 256)
+  // Zero would keep every entry on disk (slice(-0)) and none in memory.
+  return coerceNonNegativeInt(process.env.AGY_BRIDGE_MAX_PARKED) || 256
 }
 const EPHEMERAL_PARKED_MAX = 16
 const DEFAULT_PROC_START_TIMEOUT_MS = 60_000
@@ -157,7 +159,18 @@ const SESSION_MCP_PRELOAD = /Preloading \d+ MCP servers of the session/
 const SESSION_MCP_FAILED = "Failed to preload the session's MCP servers"
 const SESSION_MCP_MS = positiveTimeout(process.env.AGY_BRIDGE_SESSION_MCP_MS, 6_000)
 const SESSION_MCP_POLL_MS = 50
+// what a server's watch is sent to make agy list the tools again
+const TOOLS_CHANGED = JSON.stringify({ event: "tools_changed" }) + "\n"
 const SESSION_MCP_RETRIES = 2
+// agy can also drop the ide-tools MCP server without a word: it starts the
+// server and lists its tools before the account is signed in, begins a new
+// MCP session once it is, and leaves the server out of that one when it
+// can't fetch the account's admin controls (GoldenLoaf12h on X: 20 of 864
+// new agy processes, 9 of 65 when six started at once; agy 1.6.1). So a
+// session that declares tools is asked to list them again before its first
+// prompt: an agy that has the server does in some 10ms, one that dropped it
+// never does, and its session opens again in another agy, as above.
+const TOOL_PROBE_MS = positiveTimeout(process.env.AGY_BRIDGE_TOOL_PROBE_MS, 5_000)
 // agy 1.6 starts the ide-tools MCP server once, when a process's first
 // session/new boots its backend ("launcher.go:332] Preloading the ide-tools
 // MCP server on port N"), gives it 15s, and on a miss says
@@ -1402,7 +1415,18 @@ function killQuietly(child) {
   }
 }
 
+// The folders one-off agy left here before (a model check's, a search's, a
+// usage read's), under today's names and those they had before 0.1.258.
+const ONE_OFF_DIRS = ["agy-models-", "agy-search-", "agy-usage-"].flatMap((name) => [name, `magpie-${name}`])
+let oneOffsSwept = false
+function sweepOneOffs() {
+  if (oneOffsSwept) return
+  oneOffsSwept = true
+  sweepTempDirs(os.tmpdir(), ONE_OFF_DIRS).catch(() => {})
+}
+
 async function askOffer(agyPath) {
+  sweepOneOffs()
   const state = ms()
   const home = currentHome()
   const gen = state.offeredGen
@@ -1463,7 +1487,7 @@ async function askOffer(agyPath) {
     clearTimeout(timer)
     conn?.close(new Error("probe done"))
     if (child) killQuietly(child)
-    if (workspace) fs.promises.rm(workspace, { recursive: true, force: true }).catch(() => {})
+    removeTempDir(workspace, child)
   }
 }
 
@@ -1782,7 +1806,7 @@ async function searchAsAccount(query, count, email, abort) {
     abort?.removeEventListener?.("abort", stop)
     conn?.close(new Error("search done"))
     if (child) killQuietly(child)
-    if (workspace) fs.promises.rm(workspace, { recursive: true, force: true }).catch(() => {})
+    removeTempDir(workspace, child)
   }
 }
 
@@ -2537,6 +2561,28 @@ function degradedSessionError(model) {
   return error
 }
 
+// This session's own offer names the model, or the one model whose level the
+// ID adds (gemini-4-neon for gemini-4-neon-high). An offer that only has
+// other levels of it (gemini-4-neon-low) doesn't count: that level may well
+// not be the account's.
+function offersModel(offeredHere, model) {
+  return Array.isArray(offeredHere) && (offeredHere.includes(model) || offeredHere.includes(offeredFamily(model)))
+}
+
+// The session lists the model and still answered session/set_model with
+// Unknown model ID, as one whose thinking levels haven't come does
+// (plugins#3137). The model is the account's, so this is no 400: it is the
+// session, closed like one with no catalog.
+function partialSessionError(model) {
+  const error = new Error(
+    `agy bridge: agy lists ${offeredFamily(model)} in this session but did not take ${model}; the session was closed, send the request again`
+  )
+  error.statusCode = 502
+  error.httpStatus = 502
+  error.code = "degraded_session"
+  return error
+}
+
 class BusyError extends Error {
   constructor(message) {
     super(message)
@@ -2568,14 +2614,19 @@ function toolsUnlistedError(count, diagnosis = "", gaveUp = false) {
 }
 
 // agy said it couldn't load the session's MCP servers, the bridge's
-// ide-tools among them, in time (plugins#2297): every prompt of the session
-// would go without the client's tools. The session opens again in another
-// agy; this is what's left when none of them could.
-function sessionMcpMissingError(count) {
+// ide-tools among them, in time (plugins#2297), or dropped them without a
+// word (lost, TOOL_PROBE_MS): every prompt of the session would go without
+// the client's tools. The session opens again in another agy; this is
+// what's left when none of them could.
+function sessionMcpMissingError(count, lost = false) {
+  const why = lost
+    ? `it dropped the bridge's MCP server and didn't list its tools again within ${TOOL_PROBE_MS / 1000}s`
+    : `"${SESSION_MCP_FAILED}" in its log`
   const error = new Error(`agy bridge: agy couldn't load the request's ${count} tool${count === 1 ? "" : "s"} into its session ` +
-    `("${SESSION_MCP_FAILED}" in its log), in ${SESSION_MCP_RETRIES + 1} agy processes. The model would have seen none of them`)
+    `(${why}), in ${SESSION_MCP_RETRIES + 1} agy processes. The model would have seen none of them`)
   error.statusCode = 502
   error.code = "session_mcp_missing"
+  error.lost = lost
   return error
 }
 
@@ -4376,7 +4427,13 @@ class Proc {
     this.ideToolsFailed = false
     this.ideToolsRead = 0
     this.listWaiters = []
+    // the newest catalog agy itself said it read: unlike listedVersion,
+    // never one it is only taken to have after TOOL_LIST_READ_MS
+    this.ackedVersion = 0
+    this.probe = null
     this.watchers = new Set()
+    // whether an ide-tools server of this agy ever kept a watch open
+    this.watcherSeen = false
     this.deniedPermissions = 0
     this.deniedHooks = 0
     // How long each step of starting agy took, in ms, for the session row
@@ -4749,7 +4806,7 @@ class Proc {
     if (this.model) await this.#setModel(this.model, this.selection, this.resumed)
     this.phases.set_model_ms = Date.now() - configured
     if (this.tools.length) await this.#waitForToolList(this.toolsVersion)
-    if (!this.toolsListed()) throw toolsUnlistedError(this.tools.length, await toolsUnlistedDiagnosis(this).catch(() => ""), this.ideToolsFailed)
+    if (!this.#catalogListed()) throw toolsUnlistedError(this.tools.length, await toolsUnlistedDiagnosis(this).catch(() => ""), this.ideToolsFailed)
     // agy loads the session's MCP servers seconds after it opened the
     // session; a prompt sent to one that failed to goes without the
     // client's tools (plugins#2297)
@@ -4758,6 +4815,9 @@ class Proc {
       this.phases.session_mcp = await this.#waitForSessionMcp()
       this.phases.session_mcp_ms = Date.now() - waited
       if (this.phases.session_mcp === "failed") throw sessionMcpMissingError(this.tools.length)
+      const probed = Date.now()
+      if (!(await this.#probeTools())) throw sessionMcpMissingError(this.tools.length, true)
+      this.phases.tools_probe_ms = Date.now() - probed
     }
   }
 
@@ -4885,6 +4945,7 @@ class Proc {
       if (this.catalogDegraded && !this.configMethodUnsupported && isUnknownModelError(error)) {
         throw degradedSessionError(model)
       }
+      if (isUnknownModelError(error) && offersModel(this.offeredHere, model)) throw partialSessionError(model)
       const wrapped = new Error(`agy bridge: model ${model} is unavailable to this agy account: ${error.message}`)
       wrapped.statusCode = 400
       throw wrapped
@@ -4969,13 +5030,48 @@ class Proc {
     this.listWaiters = this.listWaiters.filter((item) => item.version > this.listedVersion)
   }
 
+  // agy said it read the catalog of that version, or, for a server that
+  // doesn't say (`acks`), asked for it.
+  toolsAcked(version) {
+    this.ackedVersion = Math.max(this.ackedVersion, version)
+    this.toolsRead(version)
+    if (this.probe && this.ackedVersion >= this.probe.version) this.probe.done(true)
+  }
+
+  // Whether agy still has the ide-tools server in its session: it is asked
+  // to list the tools again and has TOOL_PROBE_MS to. A server agy starts
+  // meanwhile lists them by itself. True for a server that never kept a
+  // watch open, which can't be asked.
+  async #probeTools() {
+    if (!this.watcherSeen) return true
+    const version = ++this.toolsVersion
+    return await new Promise((resolve) => {
+      const done = (alive) => {
+        if (this.probe !== probe) return
+        this.probe = null
+        clearTimeout(timer)
+        resolve(alive)
+      }
+      const probe = { version, done }
+      const timer = setTimeout(done, TOOL_PROBE_MS, false)
+      this.probe = probe
+      this.#pushToolsChanged()
+    })
+  }
+
+  #pushToolsChanged() {
+    for (const socket of this.watchers) {
+      try { socket.write(TOOLS_CHANGED) } catch {}
+    }
+  }
+
   // The catalog agy asks for. A server that `acks` says when agy has read it
   // (toolsRead), and is taken to have after TOOL_LIST_READ_MS without a word;
   // for one that doesn't, asking is all there is to go by.
   listTools(acks = false) {
     const version = this.toolsVersion
     if (acks) setTimeout(() => this.toolsRead(version), TOOL_LIST_READ_MS).unref?.()
-    else this.toolsRead(version)
+    else this.toolsAcked(version)
     // agy loads an MCP tool on demand, out of the model's function list, unless
     // the server marks it always loaded; tools with larger schemas were left out
     // and the model could not reach them (#989). Every client-declared tool is
@@ -4994,15 +5090,24 @@ class Proc {
 
   addWatcher(socket) {
     this.watchers.add(socket)
+    this.watcherSeen = true
     socket.once("close", () => this.watchers.delete(socket))
+    // one that listed just before a probe began missed its event
+    if (this.probe) try { socket.write(TOOLS_CHANGED) } catch {}
   }
 
   // Whether agy has listed the catalog the client declares now. agy reads
   // the tools from the ide-tools MCP server it starts through `nc`; when that
   // never runs or never answers, the model sees only agy's own manage_task
   // (plugins#1239).
-  toolsListed() {
+  #catalogListed() {
     return !this.tools.length || this.listedVersion >= this.toolsVersion
+  }
+
+  // The same, and the server it listed them from is still there: agy closes
+  // the server it drops, and its watch with it.
+  toolsListed() {
+    return !this.tools.length || (this.#catalogListed() && (!this.watcherSeen || this.watchers.size > 0))
   }
 
   // Whether the client now declares a tool agy has not listed. agy checks a
@@ -5035,9 +5140,7 @@ class Proc {
   async #announceTools() {
     const version = ++this.toolsVersion
     if (!this.watchers.size) return
-    for (const socket of this.watchers) {
-      try { socket.write(JSON.stringify({ event: "tools_changed" }) + "\n") } catch {}
-    }
+    this.#pushToolsChanged()
     await this.#waitForToolList(version)
   }
 
@@ -6350,6 +6453,7 @@ class Proc {
       clearTimeout(waiter.timer)
       waiter.resolve()
     }
+    this.probe?.done(false)
     if (this.turn && !this.turn.done && !this.stopping) this.turn.fail(error)
   }
 
@@ -8334,6 +8438,7 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
   // first, so a resumed session is never held by two (plugins#2297). So
   // is one that never listed them (toolsUnlistedError's freshAgy).
   let sessionMcpRetries = 0
+  let toolsLost = 0
   for (;;) {
     try {
       if (proc === spare) await spare.adopt(key, { ...opts, resume })
@@ -8343,6 +8448,7 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
       await proc.stop().catch(() => {})
       if (!toolsRetryable(error) || sessionMcpRetries >= SESSION_MCP_RETRIES) throw error
       sessionMcpRetries++
+      if (error.lost) toolsLost++
       proc = new Proc(agyPath, key, { ...opts, resume })
     }
   }
@@ -8367,6 +8473,7 @@ async function acquireProcLocked(agyPath, convKey, opts, isFreshConversation, fo
     ...foldFull ? { fold_full: foldFull } : {},
     ...foldLoop ? { fold_loop: true } : {},
     ...sessionMcpRetries ? { session_mcp_retries: sessionMcpRetries } : {},
+    ...toolsLost ? { tools_lost: toolsLost } : {},
     ...proc.phases,
   })
   return { proc, history: proc.resumedStep || proc.resumedRebase ? resume.expectedMessages : opts.history }
@@ -13512,7 +13619,7 @@ function handleControlConnection(socket) {
       }
       if (message.kind === "listed") {
         // never one the bridge hasn't made
-        if (Number.isInteger(message.version)) proc.toolsRead(Math.min(message.version, proc.toolsVersion))
+        if (Number.isInteger(message.version)) proc.toolsAcked(Math.min(message.version, proc.toolsVersion))
         socket.end(JSON.stringify({ result: {} }) + "\n")
         return
       }

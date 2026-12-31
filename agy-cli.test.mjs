@@ -20,6 +20,7 @@ for (const [name, mocks] of [
   ["platform.mjs", true],
   ["away-folder.mjs", false],
   ["mei-temp.mjs", false],
+  ["tempdirs.mjs", false],
   ["compat.mjs", true],
   ["prefill.mjs", false],
   ["images.mjs", false],
